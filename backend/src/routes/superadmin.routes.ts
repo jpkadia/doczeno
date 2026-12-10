@@ -1,10 +1,13 @@
 import { Router, Request, Response, NextFunction } from "express";
 import mongoose from "mongoose";
-import { Organization, Doctor, Website, User, Appointment, AIContent, Review, PlatformConfig, ChatbotConversation } from "@/models";
+import { z } from "zod";
+import { Organization, Doctor, Website, User, Appointment, AIContent, Review, PlatformConfig, ChatbotConversation, AdminSession } from "@/models";
 import { requireAuthenticatedUser } from "@/middleware/auth";
 import { requireRole } from "@/middleware/rbac";
 import { UserRole } from "@/types";
 import { logAuditEvent } from "@/services/audit.service";
+import { AuthService } from "@/services/auth.service";
+import { OtpService } from "@/services/otp.service";
 import { PlatformConfigService } from "@/services/platform-config.service";
 import { GeminiLoggerService } from "@/services/gemini-logger.service";
 import { MediaService } from "@/services/media.service";
@@ -16,6 +19,201 @@ export const superadminRouter = Router();
 // Enforce authentication and SUPERADMIN role across all routes
 superadminRouter.use(requireAuthenticatedUser);
 superadminRouter.use(requireRole([UserRole.SUPERADMIN]));
+
+const superadminEmailField = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .email("Please provide a valid admin email address");
+
+const superadminEmailUpdateSchema = z
+  .object({
+    email: superadminEmailField.optional(),
+    adminEmail: superadminEmailField.optional(),
+    otp: z.string().trim().optional(),
+  })
+  .refine((data) => Boolean(data.adminEmail || data.email), {
+    message: "Please provide adminEmail",
+  });
+
+const superadminPasswordRule = z
+  .string()
+  .min(6, "Password must be at least 6 characters")
+  .regex(/[A-Z]/, "Password must contain at least 1 uppercase letter")
+  .regex(/[0-9]/, "Password must contain at least 1 number")
+  .regex(/[^A-Za-z0-9]/, "Password must contain at least 1 special symbol");
+
+const superadminPasswordUpdateSchema = z
+  .object({
+    newPassword: superadminPasswordRule.optional(),
+    password: superadminPasswordRule.optional(),
+    confirmPassword: z.string().optional(),
+  })
+  .superRefine((data, ctx) => {
+    const pwd = data.newPassword ?? data.password;
+    if (!pwd) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "New password is required",
+        path: ["newPassword"],
+      });
+      return;
+    }
+    if (data.confirmPassword !== undefined && pwd !== data.confirmPassword) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Password and Confirm Password must match",
+        path: ["confirmPassword"],
+      });
+    }
+  });
+
+async function revokeUserActiveSessions(userId: mongoose.Types.ObjectId | string): Promise<void> {
+  await AdminSession.updateMany(
+    { userId, status: "ACTIVE" },
+    { $set: { status: "LOGGED_OUT", logoutAt: new Date(), logoutReason: "REVOKED" } }
+  ).catch(() => {});
+}
+
+async function resolveOrganizationAdminContext(paramId: string) {
+  const org = mongoose.Types.ObjectId.isValid(paramId)
+    ? await Organization.findById(paramId)
+    : await Organization.findOne({ slug: paramId.toLowerCase() });
+  if (!org) return null;
+
+  const adminUser =
+    (await User.findOne({ organizationId: org._id, role: UserRole.HOSPITAL_ADMIN })) ||
+    (org.email
+      ? await User.findOne({ email: org.email.toLowerCase().trim(), role: UserRole.HOSPITAL_ADMIN })
+      : null);
+
+  if (adminUser && (!adminUser.organizationId || adminUser.organizationId.toString() !== org._id.toString())) {
+    adminUser.organizationId = org._id as mongoose.Types.ObjectId;
+    await adminUser.save().catch(() => {});
+  }
+
+  return { org, adminUser };
+}
+
+async function resolveDoctorAdminContext(paramId: string) {
+  const doctor = mongoose.Types.ObjectId.isValid(paramId)
+    ? await Doctor.findById(paramId)
+    : await Doctor.findOne({ slug: paramId.toLowerCase() });
+  if (!doctor) return null;
+
+  const expectedRole = doctor.organizationId ? UserRole.HOSPITAL_DOCTOR : UserRole.ONLY_DOCTOR;
+  const doctorUser =
+    (doctor.userId ? await User.findById(doctor.userId) : null) ||
+    (await User.findOne({ doctorProfileId: doctor._id, role: expectedRole })) ||
+    (await User.findOne({ doctorProfileId: doctor._id })) ||
+    (doctor.email
+      ? await User.findOne({ email: doctor.email.toLowerCase().trim(), role: expectedRole })
+      : null);
+
+  if (doctorUser) {
+    if (!doctorUser.doctorProfileId || doctorUser.doctorProfileId.toString() !== doctor._id.toString()) {
+      doctorUser.doctorProfileId = doctor._id as mongoose.Types.ObjectId;
+      await doctorUser.save().catch(() => {});
+    }
+    if (!doctor.userId || doctor.userId.toString() !== doctorUser._id.toString()) {
+      doctor.userId = doctorUser._id as mongoose.Types.ObjectId;
+      await doctor.save().catch(() => {});
+    }
+  }
+
+  return { doctor, doctorUser, expectedRole };
+}
+
+async function validateAdminEmailChangeTarget(params: {
+  adminUser: any;
+  newAdminEmail: string;
+  expectedRole: UserRole;
+  conflictMessage: string;
+  requireDifferentEmail?: boolean;
+}): Promise<{ ok: true } | { ok: false; status: number; error: string; code: string }> {
+  const { adminUser, newAdminEmail, expectedRole, conflictMessage, requireDifferentEmail } = params;
+  if (!adminUser) {
+    return {
+      ok: false,
+      status: 404,
+      error: "Associated administrator login account not found.",
+      code: "ADMIN_USER_NOT_FOUND",
+    };
+  }
+
+  if (requireDifferentEmail && adminUser.email === newAdminEmail) {
+    return {
+      ok: false,
+      status: 400,
+      error: "New email must be different from the current admin login email.",
+      code: "SAME_EMAIL",
+    };
+  }
+
+  const targetRole = adminUser.role || expectedRole;
+  const conflict = await User.findOne({
+    email: newAdminEmail,
+    role: targetRole,
+    _id: { $ne: adminUser._id },
+  }).select("_id");
+
+  if (conflict) {
+    return {
+      ok: false,
+      status: 409,
+      error: conflictMessage,
+      code: "EMAIL_ALREADY_IN_USE",
+    };
+  }
+
+  return { ok: true };
+}
+
+async function updateAdminLoginEmailRecord(params: {
+  adminUser: any;
+  newAdminEmail: string;
+  expectedRole: UserRole;
+  conflictMessage: string;
+}): Promise<{ ok: true; previousEmail: string | null; changed: boolean } | { ok: false; status: number; error: string; code: string }> {
+  const { adminUser, newAdminEmail, expectedRole, conflictMessage } = params;
+  const check = await validateAdminEmailChangeTarget({
+    adminUser,
+    newAdminEmail,
+    expectedRole,
+    conflictMessage,
+  });
+  if (!check.ok) return check;
+
+  const previousEmail = adminUser.email || null;
+  const changed = previousEmail !== newAdminEmail;
+  if (changed) {
+    adminUser.email = newAdminEmail;
+    await adminUser.save();
+    await revokeUserActiveSessions(adminUser._id);
+  }
+
+  return { ok: true, previousEmail, changed };
+}
+
+async function updateAdminPasswordRecord(params: {
+  adminUser: any;
+  newPassword: string;
+}): Promise<{ ok: true } | { ok: false; status: number; error: string; code: string }> {
+  const { adminUser, newPassword } = params;
+  if (!adminUser) {
+    return {
+      ok: false,
+      status: 404,
+      error: "Associated administrator login account not found.",
+      code: "ADMIN_USER_NOT_FOUND",
+    };
+  }
+
+  adminUser.passwordHash = await AuthService.hashPassword(newPassword);
+  await adminUser.save();
+  await revokeUserActiveSessions(adminUser._id);
+  return { ok: true };
+}
 
 /**
  * GET /api/v1/superadmin/stats
@@ -74,10 +272,18 @@ superadminRouter.get("/organizations", async (req: Request, res: Response, next:
     const filter: Record<string, unknown> = {};
 
     if (search) {
+      const matchingAdminOrgIds = await User.find({
+        role: UserRole.HOSPITAL_ADMIN,
+        email: { $regex: search, $options: "i" },
+        organizationId: { $ne: null },
+      }).distinct("organizationId");
+
       filter.$or = [
         { name: { $regex: search, $options: "i" } },
         { slug: { $regex: search, $options: "i" } },
+        { email: { $regex: search, $options: "i" } },
         { "address.city": { $regex: search, $options: "i" } },
+        ...(matchingAdminOrgIds.length > 0 ? [{ _id: { $in: matchingAdminOrgIds } }] : []),
       ];
     }
     if (type) filter.type = type;
@@ -92,10 +298,32 @@ superadminRouter.get("/organizations", async (req: Request, res: Response, next:
       Organization.countDocuments(filter),
     ]);
 
+    const orgIds = organizations.map((o) => o._id);
+    const adminUsers = orgIds.length > 0
+      ? await User.find({
+          organizationId: { $in: orgIds },
+          role: UserRole.HOSPITAL_ADMIN,
+        })
+          .select("_id email organizationId")
+          .lean()
+      : [];
+
+    const adminEmailByOrgId = new Map<string, string>();
+    for (const u of adminUsers) {
+      if (u.organizationId) {
+        adminEmailByOrgId.set(u.organizationId.toString(), u.email);
+      }
+    }
+
+    const enrichedOrganizations = organizations.map((o) => ({
+      ...o.toObject(),
+      adminEmail: adminEmailByOrgId.get(o._id.toString()) || null,
+    }));
+
     res.status(200).json({
       success: true,
       data: {
-        organizations,
+        organizations: enrichedOrganizations,
         total,
         page: pageNum,
         totalPages: Math.ceil(total / limitNum),
@@ -205,7 +433,14 @@ superadminRouter.patch("/organizations/:id/status", async (req: Request, res: Re
  */
 superadminRouter.patch("/organizations/:id/chatbot-settings", async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const { isWebsiteChatbotEnabled, isAdminChatbotEnabled, isChatbotBookingEnabled } = req.body;
+    const {
+      isWebsiteChatbotEnabled,
+      isAdminChatbotEnabled,
+      isFormBookingEnabled,
+      isChatbotBookingEnabled,
+      isAppointmentTrackingBoxEnabled,
+      isChatbotTrackingEnabled,
+    } = req.body;
     let org: any = null;
     const paramId = String(req.params.id || "");
     if (mongoose.Types.ObjectId.isValid(paramId)) {
@@ -219,16 +454,36 @@ superadminRouter.patch("/organizations/:id/chatbot-settings", async (req: Reques
       return;
     }
 
+    const doctorCascadeOff: Record<string, boolean> = {};
     if (typeof isWebsiteChatbotEnabled === "boolean") {
       org.isWebsiteChatbotEnabled = isWebsiteChatbotEnabled;
+      if (!isWebsiteChatbotEnabled) doctorCascadeOff.isWebsiteChatbotEnabled = false;
     }
     if (typeof isAdminChatbotEnabled === "boolean") {
       org.isAdminChatbotEnabled = isAdminChatbotEnabled;
+      if (!isAdminChatbotEnabled) doctorCascadeOff.isAdminChatbotEnabled = false;
+    }
+    if (typeof isFormBookingEnabled === "boolean") {
+      org.isFormBookingEnabled = isFormBookingEnabled;
+      if (!isFormBookingEnabled) doctorCascadeOff.isFormBookingEnabled = false;
     }
     if (typeof isChatbotBookingEnabled === "boolean") {
       org.isChatbotBookingEnabled = isChatbotBookingEnabled;
+      if (!isChatbotBookingEnabled) doctorCascadeOff.isChatbotBookingEnabled = false;
+    }
+    if (typeof isAppointmentTrackingBoxEnabled === "boolean") {
+      org.isAppointmentTrackingBoxEnabled = isAppointmentTrackingBoxEnabled;
+      if (!isAppointmentTrackingBoxEnabled) doctorCascadeOff.isAppointmentTrackingBoxEnabled = false;
+    }
+    if (typeof isChatbotTrackingEnabled === "boolean") {
+      org.isChatbotTrackingEnabled = isChatbotTrackingEnabled;
+      if (!isChatbotTrackingEnabled) doctorCascadeOff.isChatbotTrackingEnabled = false;
     }
     await org.save();
+
+    if (Object.keys(doctorCascadeOff).length > 0) {
+      await Doctor.updateMany({ organizationId: org._id }, { $set: doctorCascadeOff });
+    }
 
     await logAuditEvent({
       userId: req.user!.userId,
@@ -241,19 +496,25 @@ superadminRouter.patch("/organizations/:id/chatbot-settings", async (req: Reques
       details: {
         isWebsiteChatbotEnabled: org.isWebsiteChatbotEnabled,
         isAdminChatbotEnabled: org.isAdminChatbotEnabled,
+        isFormBookingEnabled: org.isFormBookingEnabled,
         isChatbotBookingEnabled: org.isChatbotBookingEnabled,
+        isAppointmentTrackingBoxEnabled: org.isAppointmentTrackingBoxEnabled,
+        isChatbotTrackingEnabled: org.isChatbotTrackingEnabled,
         organizationName: org.name,
       },
     });
 
     res.status(200).json({
       success: true,
-      message: "Organization chatbot settings updated successfully",
+      message: "Organization website & AI controls updated successfully",
       data: {
         id: org._id,
         isWebsiteChatbotEnabled: org.isWebsiteChatbotEnabled,
         isAdminChatbotEnabled: org.isAdminChatbotEnabled,
+        isFormBookingEnabled: org.isFormBookingEnabled,
         isChatbotBookingEnabled: org.isChatbotBookingEnabled,
+        isAppointmentTrackingBoxEnabled: org.isAppointmentTrackingBoxEnabled,
+        isChatbotTrackingEnabled: org.isChatbotTrackingEnabled,
       },
     });
   } catch (error) {
@@ -387,6 +648,233 @@ superadminRouter.patch("/organizations/:id/doctor-onboarding-visibility", async 
 });
 
 /**
+ * POST /api/v1/superadmin/organizations/:id/email/send-otp
+ * Sends a 6-digit verification OTP to the NEW hospital admin login email before updating it.
+ */
+superadminRouter.post("/organizations/:id/email/send-otp", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = superadminEmailUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        error: parsed.error.issues.map((i) => i.message).join(", "),
+        code: "VALIDATION_ERROR",
+      });
+      return;
+    }
+
+    const nextAdminEmail = (parsed.data.adminEmail ?? parsed.data.email)!;
+    const context = await resolveOrganizationAdminContext(String(req.params.id || ""));
+    if (!context) {
+      res.status(404).json({ success: false, error: "Organization not found", code: "NOT_FOUND" });
+      return;
+    }
+
+    const { org, adminUser } = context;
+    const check = await validateAdminEmailChangeTarget({
+      adminUser,
+      newAdminEmail: nextAdminEmail,
+      expectedRole: UserRole.HOSPITAL_ADMIN,
+      conflictMessage: "This email is already registered to another hospital admin account.",
+      requireDifferentEmail: true,
+    });
+    if (!check.ok) {
+      res.status(check.status).json({
+        success: false,
+        error: check.error,
+        code: check.code,
+      });
+      return;
+    }
+
+    const otpResult = await OtpService.generateAndSendOtp({
+      email: nextAdminEmail,
+      name: org.name,
+      purpose: "EMAIL_CHANGE",
+    });
+
+    res.status(200).json({
+      success: true,
+      message: otpResult.message,
+      data: { targetEmail: nextAdminEmail },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
+ * PATCH /api/v1/superadmin/organizations/:id/email
+ * Verifies the 6-digit OTP sent to the new email and updates ONLY User.email.
+ * Public website contact/inquiry email (Organization.email) is left untouched.
+ */
+superadminRouter.patch("/organizations/:id/email", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = superadminEmailUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        error: parsed.error.issues.map((i) => i.message).join(", "),
+        code: "VALIDATION_ERROR",
+      });
+      return;
+    }
+
+    const nextAdminEmail = (parsed.data.adminEmail ?? parsed.data.email)!;
+    const context = await resolveOrganizationAdminContext(String(req.params.id || ""));
+    if (!context) {
+      res.status(404).json({ success: false, error: "Organization not found", code: "NOT_FOUND" });
+      return;
+    }
+
+    const { org, adminUser } = context;
+    const preCheck = await validateAdminEmailChangeTarget({
+      adminUser,
+      newAdminEmail: nextAdminEmail,
+      expectedRole: UserRole.HOSPITAL_ADMIN,
+      conflictMessage: "This email is already registered to another hospital admin account.",
+    });
+    if (!preCheck.ok) {
+      res.status(preCheck.status).json({
+        success: false,
+        error: preCheck.error,
+        code: preCheck.code,
+      });
+      return;
+    }
+
+    const cleanOtp = (parsed.data.otp || "").trim();
+    if (!cleanOtp || !/^\d{6}$/.test(cleanOtp)) {
+      res.status(400).json({
+        success: false,
+        error: "Please enter the 6-digit OTP sent to the new admin email.",
+        code: "OTP_REQUIRED",
+      });
+      return;
+    }
+
+    try {
+      await OtpService.verifyOtp({
+        email: nextAdminEmail,
+        otp: cleanOtp,
+        purpose: "EMAIL_CHANGE",
+      });
+    } catch (otpErr: unknown) {
+      res.status(400).json({
+        success: false,
+        error: otpErr instanceof Error ? otpErr.message : "Invalid or expired verification code.",
+        code: "INVALID_OTP",
+      });
+      return;
+    }
+
+    const loginUpdate = await updateAdminLoginEmailRecord({
+      adminUser,
+      newAdminEmail: nextAdminEmail,
+      expectedRole: UserRole.HOSPITAL_ADMIN,
+      conflictMessage: "This email is already registered to another hospital admin account.",
+    });
+    if (!loginUpdate.ok) {
+      res.status(loginUpdate.status).json({
+        success: false,
+        error: loginUpdate.error,
+        code: loginUpdate.code,
+      });
+      return;
+    }
+
+    await logAuditEvent({
+      userId: req.user!.userId,
+      userEmail: req.user!.email,
+      userRole: req.user!.role,
+      action: "SUPERADMIN_ORG_EMAIL_UPDATED",
+      entityType: "Organization",
+      entityId: org._id.toString(),
+      organizationId: org._id.toString(),
+      details: {
+        orgName: org.name,
+        slug: org.slug,
+        previousAdminEmail: loginUpdate.previousEmail,
+        newAdminEmail: adminUser!.email,
+      },
+    });
+
+    res.status(200).json({
+      success: true,
+      message: "Hospital admin login email updated successfully.",
+      data: {
+        organizationId: org._id.toString(),
+        adminEmail: adminUser!.email,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
+ * PATCH /api/v1/superadmin/organizations/:id/password
+ * Allows Superadmin to reset/change a hospital/clinic admin's password.
+ */
+superadminRouter.patch("/organizations/:id/password", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = superadminPasswordUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        error: parsed.error.issues.map((i) => i.message).join(", "),
+        code: "VALIDATION_ERROR",
+      });
+      return;
+    }
+
+    const newPassword = (parsed.data.newPassword ?? parsed.data.password)!;
+    const context = await resolveOrganizationAdminContext(String(req.params.id || ""));
+    if (!context) {
+      res.status(404).json({ success: false, error: "Organization not found", code: "NOT_FOUND" });
+      return;
+    }
+
+    const { org, adminUser } = context;
+    const pwdUpdate = await updateAdminPasswordRecord({ adminUser, newPassword });
+    if (!pwdUpdate.ok) {
+      res.status(pwdUpdate.status).json({
+        success: false,
+        error: pwdUpdate.error,
+        code: pwdUpdate.code,
+      });
+      return;
+    }
+
+    await logAuditEvent({
+      userId: req.user!.userId,
+      userEmail: req.user!.email,
+      userRole: req.user!.role,
+      action: "SUPERADMIN_ORG_PASSWORD_UPDATED",
+      entityType: "Organization",
+      entityId: org._id.toString(),
+      organizationId: org._id.toString(),
+      details: {
+        orgName: org.name,
+        slug: org.slug,
+        targetAdminEmail: adminUser!.email,
+      },
+    });
+
+    res.status(200).json({
+      success: true,
+      message: "Hospital admin password updated successfully.",
+      data: {
+        organizationId: org._id.toString(),
+        adminEmail: adminUser!.email,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
  * PUT /api/v1/superadmin/organizations/:id
  * Content updates are strictly disabled for superadmin
  */
@@ -503,10 +991,18 @@ superadminRouter.get("/doctors", async (req: Request, res: Response, next: NextF
     const filter: Record<string, unknown> = {};
 
     if (search) {
+      const matchingDoctorIds = await User.find({
+        role: { $in: [UserRole.ONLY_DOCTOR, UserRole.HOSPITAL_DOCTOR] },
+        email: { $regex: search, $options: "i" },
+        doctorProfileId: { $ne: null },
+      }).distinct("doctorProfileId");
+
       filter.$or = [
         { doctorName: { $regex: search, $options: "i" } },
         { slug: { $regex: search, $options: "i" } },
+        { email: { $regex: search, $options: "i" } },
         { specialization: { $regex: search, $options: "i" } },
+        ...(matchingDoctorIds.length > 0 ? [{ _id: { $in: matchingDoctorIds } }] : []),
       ];
     }
     if (specialization) filter.specialization = specialization;
@@ -527,10 +1023,41 @@ superadminRouter.get("/doctors", async (req: Request, res: Response, next: NextF
       Doctor.countDocuments(filter),
     ]);
 
+    const docIds = doctors.map((d) => d._id);
+    const docUserIds = doctors.map((d) => d.userId).filter(Boolean);
+    const doctorUsers = docIds.length > 0
+      ? await User.find({
+          role: { $in: [UserRole.ONLY_DOCTOR, UserRole.HOSPITAL_DOCTOR] },
+          $or: [
+            { doctorProfileId: { $in: docIds } },
+            ...(docUserIds.length > 0 ? [{ _id: { $in: docUserIds } }] : []),
+          ],
+        })
+          .select("_id email role doctorProfileId")
+          .lean()
+      : [];
+
+    const emailByUserId = new Map<string, string>();
+    const emailByDocId = new Map<string, string>();
+    for (const u of doctorUsers) {
+      emailByUserId.set(u._id.toString(), u.email);
+      if (u.doctorProfileId) {
+        emailByDocId.set(u.doctorProfileId.toString(), u.email);
+      }
+    }
+
+    const enrichedDoctors = doctors.map((d) => ({
+      ...d.toObject(),
+      adminEmail:
+        (d.userId ? emailByUserId.get(d.userId.toString()) : undefined) ||
+        emailByDocId.get(d._id.toString()) ||
+        null,
+    }));
+
     res.status(200).json({
       success: true,
       data: {
-        doctors,
+        doctors: enrichedDoctors,
         total,
         page: pageNum,
         totalPages: Math.ceil(total / limitNum),
@@ -615,7 +1142,14 @@ superadminRouter.patch("/doctors/:id/status", async (req: Request, res: Response
  */
 superadminRouter.patch("/doctors/:id/chatbot-settings", async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const { isWebsiteChatbotEnabled, isAdminChatbotEnabled, isChatbotBookingEnabled } = req.body;
+    const {
+      isWebsiteChatbotEnabled,
+      isAdminChatbotEnabled,
+      isFormBookingEnabled,
+      isChatbotBookingEnabled,
+      isAppointmentTrackingBoxEnabled,
+      isChatbotTrackingEnabled,
+    } = req.body;
     let doctor: any = null;
     const paramId = String(req.params.id || "");
     if (mongoose.Types.ObjectId.isValid(paramId)) {
@@ -634,10 +1168,15 @@ superadminRouter.patch("/doctors/:id/chatbot-settings", async (req: Request, res
       doctor.organizationId &&
       (isWebsiteChatbotEnabled === true ||
         isAdminChatbotEnabled === true ||
-        isChatbotBookingEnabled === true)
+        isFormBookingEnabled === true ||
+        isChatbotBookingEnabled === true ||
+        isAppointmentTrackingBoxEnabled === true ||
+        isChatbotTrackingEnabled === true)
     ) {
       const parentOrg = await Organization.findById(doctor.organizationId)
-        .select("name isWebsiteChatbotEnabled isAdminChatbotEnabled isChatbotBookingEnabled")
+        .select(
+          "name isWebsiteChatbotEnabled isAdminChatbotEnabled isFormBookingEnabled isChatbotBookingEnabled isAppointmentTrackingBoxEnabled isChatbotTrackingEnabled"
+        )
         .lean();
       if (parentOrg) {
         if (isWebsiteChatbotEnabled === true && parentOrg.isWebsiteChatbotEnabled === false) {
@@ -656,11 +1195,35 @@ superadminRouter.patch("/doctors/:id/chatbot-settings", async (req: Request, res
           });
           return;
         }
+        if (isFormBookingEnabled === true && parentOrg.isFormBookingEnabled === false) {
+          res.status(400).json({
+            success: false,
+            error: `Website Form Booking is currently turned OFF for parent hospital (${parentOrg.name}). Enable it on the hospital first.`,
+            code: "PARENT_HOSPITAL_CONTROL_DISABLED",
+          });
+          return;
+        }
         if (isChatbotBookingEnabled === true && parentOrg.isChatbotBookingEnabled === false) {
           res.status(400).json({
             success: false,
             error: `Book Appointment on Chatbot is currently turned OFF for parent hospital (${parentOrg.name}). Enable it on the hospital first.`,
             code: "PARENT_HOSPITAL_CHATBOT_DISABLED",
+          });
+          return;
+        }
+        if (isAppointmentTrackingBoxEnabled === true && parentOrg.isAppointmentTrackingBoxEnabled === false) {
+          res.status(400).json({
+            success: false,
+            error: `Appointment Status Box is currently turned OFF for parent hospital (${parentOrg.name}). Enable it on the hospital first.`,
+            code: "PARENT_HOSPITAL_CONTROL_DISABLED",
+          });
+          return;
+        }
+        if (isChatbotTrackingEnabled === true && parentOrg.isChatbotTrackingEnabled === false) {
+          res.status(400).json({
+            success: false,
+            error: `Chatbot Appointment Tracking is currently turned OFF for parent hospital (${parentOrg.name}). Enable it on the hospital first.`,
+            code: "PARENT_HOSPITAL_CONTROL_DISABLED",
           });
           return;
         }
@@ -673,8 +1236,17 @@ superadminRouter.patch("/doctors/:id/chatbot-settings", async (req: Request, res
     if (typeof isAdminChatbotEnabled === "boolean") {
       doctor.isAdminChatbotEnabled = isAdminChatbotEnabled;
     }
+    if (typeof isFormBookingEnabled === "boolean") {
+      doctor.isFormBookingEnabled = isFormBookingEnabled;
+    }
     if (typeof isChatbotBookingEnabled === "boolean") {
       doctor.isChatbotBookingEnabled = isChatbotBookingEnabled;
+    }
+    if (typeof isAppointmentTrackingBoxEnabled === "boolean") {
+      doctor.isAppointmentTrackingBoxEnabled = isAppointmentTrackingBoxEnabled;
+    }
+    if (typeof isChatbotTrackingEnabled === "boolean") {
+      doctor.isChatbotTrackingEnabled = isChatbotTrackingEnabled;
     }
     await doctor.save();
 
@@ -690,19 +1262,25 @@ superadminRouter.patch("/doctors/:id/chatbot-settings", async (req: Request, res
       details: {
         isWebsiteChatbotEnabled: doctor.isWebsiteChatbotEnabled,
         isAdminChatbotEnabled: doctor.isAdminChatbotEnabled,
+        isFormBookingEnabled: doctor.isFormBookingEnabled,
         isChatbotBookingEnabled: doctor.isChatbotBookingEnabled,
+        isAppointmentTrackingBoxEnabled: doctor.isAppointmentTrackingBoxEnabled,
+        isChatbotTrackingEnabled: doctor.isChatbotTrackingEnabled,
         doctorName: doctor.doctorName,
       },
     });
 
     res.status(200).json({
       success: true,
-      message: "Doctor chatbot settings updated successfully",
+      message: "Doctor website & AI controls updated successfully",
       data: {
         id: doctor._id,
         isWebsiteChatbotEnabled: doctor.isWebsiteChatbotEnabled,
         isAdminChatbotEnabled: doctor.isAdminChatbotEnabled,
+        isFormBookingEnabled: doctor.isFormBookingEnabled,
         isChatbotBookingEnabled: doctor.isChatbotBookingEnabled,
+        isAppointmentTrackingBoxEnabled: doctor.isAppointmentTrackingBoxEnabled,
+        isChatbotTrackingEnabled: doctor.isChatbotTrackingEnabled,
       },
     });
   } catch (error) {
@@ -778,6 +1356,235 @@ superadminRouter.patch("/doctors/:id/ai-regenerate-settings", async (req: Reques
       data: {
         id: doctor._id,
         isAiRegenerateEnabled: doctor.isAiRegenerateEnabled,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
+ * POST /api/v1/superadmin/doctors/:id/email/send-otp
+ * Sends a 6-digit verification OTP to the NEW doctor admin login email before updating it.
+ */
+superadminRouter.post("/doctors/:id/email/send-otp", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = superadminEmailUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        error: parsed.error.issues.map((i) => i.message).join(", "),
+        code: "VALIDATION_ERROR",
+      });
+      return;
+    }
+
+    const nextAdminEmail = (parsed.data.adminEmail ?? parsed.data.email)!;
+    const context = await resolveDoctorAdminContext(String(req.params.id || ""));
+    if (!context) {
+      res.status(404).json({ success: false, error: "Doctor not found", code: "NOT_FOUND" });
+      return;
+    }
+
+    const { doctor, doctorUser, expectedRole } = context;
+    const check = await validateAdminEmailChangeTarget({
+      adminUser: doctorUser,
+      newAdminEmail: nextAdminEmail,
+      expectedRole,
+      conflictMessage: `This email is already registered to another ${doctor.organizationId ? "hospital doctor" : "only doctor"} account.`,
+      requireDifferentEmail: true,
+    });
+    if (!check.ok) {
+      res.status(check.status).json({
+        success: false,
+        error: check.error,
+        code: check.code,
+      });
+      return;
+    }
+
+    const otpResult = await OtpService.generateAndSendOtp({
+      email: nextAdminEmail,
+      name: doctor.doctorName,
+      purpose: "EMAIL_CHANGE",
+    });
+
+    res.status(200).json({
+      success: true,
+      message: otpResult.message,
+      data: { targetEmail: nextAdminEmail },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
+ * PATCH /api/v1/superadmin/doctors/:id/email
+ * Verifies the 6-digit OTP sent to the new email and updates ONLY User.email.
+ * Public website contact/inquiry email (Doctor.email) is left untouched.
+ */
+superadminRouter.patch("/doctors/:id/email", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = superadminEmailUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        error: parsed.error.issues.map((i) => i.message).join(", "),
+        code: "VALIDATION_ERROR",
+      });
+      return;
+    }
+
+    const nextAdminEmail = (parsed.data.adminEmail ?? parsed.data.email)!;
+    const context = await resolveDoctorAdminContext(String(req.params.id || ""));
+    if (!context) {
+      res.status(404).json({ success: false, error: "Doctor not found", code: "NOT_FOUND" });
+      return;
+    }
+
+    const { doctor, doctorUser, expectedRole } = context;
+    const preCheck = await validateAdminEmailChangeTarget({
+      adminUser: doctorUser,
+      newAdminEmail: nextAdminEmail,
+      expectedRole,
+      conflictMessage: `This email is already registered to another ${doctor.organizationId ? "hospital doctor" : "only doctor"} account.`,
+    });
+    if (!preCheck.ok) {
+      res.status(preCheck.status).json({
+        success: false,
+        error: preCheck.error,
+        code: preCheck.code,
+      });
+      return;
+    }
+
+    const cleanOtp = (parsed.data.otp || "").trim();
+    if (!cleanOtp || !/^\d{6}$/.test(cleanOtp)) {
+      res.status(400).json({
+        success: false,
+        error: "Please enter the 6-digit OTP sent to the new admin email.",
+        code: "OTP_REQUIRED",
+      });
+      return;
+    }
+
+    try {
+      await OtpService.verifyOtp({
+        email: nextAdminEmail,
+        otp: cleanOtp,
+        purpose: "EMAIL_CHANGE",
+      });
+    } catch (otpErr: unknown) {
+      res.status(400).json({
+        success: false,
+        error: otpErr instanceof Error ? otpErr.message : "Invalid or expired verification code.",
+        code: "INVALID_OTP",
+      });
+      return;
+    }
+
+    const loginUpdate = await updateAdminLoginEmailRecord({
+      adminUser: doctorUser,
+      newAdminEmail: nextAdminEmail,
+      expectedRole,
+      conflictMessage: `This email is already registered to another ${doctor.organizationId ? "hospital doctor" : "only doctor"} account.`,
+    });
+    if (!loginUpdate.ok) {
+      res.status(loginUpdate.status).json({
+        success: false,
+        error: loginUpdate.error,
+        code: loginUpdate.code,
+      });
+      return;
+    }
+
+    await logAuditEvent({
+      userId: req.user!.userId,
+      userEmail: req.user!.email,
+      userRole: req.user!.role,
+      action: "SUPERADMIN_DOCTOR_EMAIL_UPDATED",
+      entityType: "Doctor",
+      entityId: doctor._id.toString(),
+      organizationId: doctor.organizationId ? doctor.organizationId.toString() : null,
+      doctorId: doctor._id.toString(),
+      details: {
+        doctorName: doctor.doctorName,
+        slug: doctor.slug,
+        previousAdminEmail: loginUpdate.previousEmail,
+        newAdminEmail: doctorUser!.email,
+      },
+    });
+
+    res.status(200).json({
+      success: true,
+      message: "Doctor admin login email updated successfully.",
+      data: {
+        doctorId: doctor._id.toString(),
+        adminEmail: doctorUser!.email,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
+ * PATCH /api/v1/superadmin/doctors/:id/password
+ * Allows Superadmin to reset/change any doctor's (Only Doctor or Hospital Doctor) admin password.
+ */
+superadminRouter.patch("/doctors/:id/password", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = superadminPasswordUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        error: parsed.error.issues.map((i) => i.message).join(", "),
+        code: "VALIDATION_ERROR",
+      });
+      return;
+    }
+
+    const newPassword = (parsed.data.newPassword ?? parsed.data.password)!;
+    const context = await resolveDoctorAdminContext(String(req.params.id || ""));
+    if (!context) {
+      res.status(404).json({ success: false, error: "Doctor not found", code: "NOT_FOUND" });
+      return;
+    }
+
+    const { doctor, doctorUser } = context;
+    const pwdUpdate = await updateAdminPasswordRecord({ adminUser: doctorUser, newPassword });
+    if (!pwdUpdate.ok) {
+      res.status(pwdUpdate.status).json({
+        success: false,
+        error: pwdUpdate.error,
+        code: pwdUpdate.code,
+      });
+      return;
+    }
+
+    await logAuditEvent({
+      userId: req.user!.userId,
+      userEmail: req.user!.email,
+      userRole: req.user!.role,
+      action: "SUPERADMIN_DOCTOR_PASSWORD_UPDATED",
+      entityType: "Doctor",
+      entityId: doctor._id.toString(),
+      organizationId: doctor.organizationId ? doctor.organizationId.toString() : null,
+      doctorId: doctor._id.toString(),
+      details: {
+        doctorName: doctor.doctorName,
+        slug: doctor.slug,
+        targetAdminEmail: doctorUser!.email,
+      },
+    });
+
+    res.status(200).json({
+      success: true,
+      message: "Doctor admin password updated successfully.",
+      data: {
+        doctorId: doctor._id.toString(),
+        adminEmail: doctorUser!.email,
       },
     });
   } catch (error) {
@@ -1231,6 +2038,102 @@ superadminRouter.patch(
         message: "Onboarding category availability updated successfully",
         data: {
           onboardingCategories: updated,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+/**
+ * GET /api/v1/superadmin/settings/website-controls
+ * Fetch global default feature flags for newly created websites + bulk apply
+ */
+superadminRouter.get(
+  "/settings/website-controls",
+  async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      const config = await PlatformConfigService.getConfig();
+      res.status(200).json({
+        success: true,
+        data: {
+          defaultWebsiteControls: config.defaultWebsiteControls,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+/**
+ * PATCH /api/v1/superadmin/settings/website-controls
+ * Update global default feature flags for new websites (and optionally apply to all existing sites)
+ */
+superadminRouter.patch(
+  "/settings/website-controls",
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const {
+        isWebsiteChatbotEnabled,
+        isAdminChatbotEnabled,
+        isFormBookingEnabled,
+        isChatbotBookingEnabled,
+        isAppointmentTrackingBoxEnabled,
+        isChatbotTrackingEnabled,
+        isAiRegenerateEnabled,
+        applyToExisting,
+      } = req.body || {};
+
+      const updated = await PlatformConfigService.updateDefaultWebsiteControls(
+        {
+          isWebsiteChatbotEnabled,
+          isAdminChatbotEnabled,
+          isFormBookingEnabled,
+          isChatbotBookingEnabled,
+          isAppointmentTrackingBoxEnabled,
+          isChatbotTrackingEnabled,
+          isAiRegenerateEnabled,
+        },
+        { userId: req.user?.userId }
+      );
+
+      let updatedOrgs = 0;
+      let updatedDocs = 0;
+      if (applyToExisting === true) {
+        const [orgRes, docRes] = await Promise.all([
+          Organization.updateMany({}, { $set: updated }),
+          Doctor.updateMany({}, { $set: updated }),
+        ]);
+        updatedOrgs = orgRes.modifiedCount || 0;
+        updatedDocs = docRes.modifiedCount || 0;
+      }
+
+      await logAuditEvent({
+        userId: req.user!.userId,
+        userEmail: req.user!.email,
+        userRole: req.user!.role,
+        action: "GLOBAL_WEBSITE_CONTROLS_UPDATED",
+        entityType: "PlatformConfig",
+        entityId: "platform_config",
+        details: {
+          ...updated,
+          applyToExisting: Boolean(applyToExisting),
+          updatedOrgs,
+          updatedDocs,
+        },
+      });
+
+      res.status(200).json({
+        success: true,
+        message: applyToExisting
+          ? "Global defaults saved and applied across all existing hospitals, doctors & websites."
+          : "Global defaults saved for all newly created hospitals, doctors & websites.",
+        data: {
+          defaultWebsiteControls: updated,
+          updatedOrgs,
+          updatedDocs,
         },
       });
     } catch (error) {

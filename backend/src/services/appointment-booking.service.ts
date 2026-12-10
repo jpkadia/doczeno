@@ -3,7 +3,6 @@ import {
   Appointment,
   IAppointment,
   Doctor,
-  Organization,
   SlotCounter,
   getNextAppointmentId,
 } from "@/models";
@@ -17,6 +16,10 @@ import {
   validateAppointmentBookingDate,
 } from "./appointment-schedule.service";
 import { logAuditEvent } from "./audit.service";
+import {
+  resolveDoctorByIdOrSlug,
+  resolveOrganizationByIdOrSlug,
+} from "@/utils/entity-resolver";
 
 export interface ResolvedSlotOption {
   slotKey: string;
@@ -381,11 +384,11 @@ export class AppointmentBookingService {
   public static async bookAppointment(
     input: BookAppointmentInput
   ): Promise<BookAppointmentResult> {
-    let targetDoctorId = input.doctorId ? String(input.doctorId) : "";
+    let targetDoctorId = input.doctorId ? String(input.doctorId).trim() : "";
     let orgDoc: any = null;
 
     if (input.organizationId) {
-      orgDoc = await Organization.findById(input.organizationId);
+      orgDoc = await resolveOrganizationByIdOrSlug(input.organizationId);
       if (!orgDoc) {
         throw createApiError("Hospital / Clinic not found.", 404, "ORGANIZATION_NOT_FOUND");
       }
@@ -394,26 +397,22 @@ export class AppointmentBookingService {
       }
     }
 
-    if (!targetDoctorId && orgDoc) {
-      const firstActive = await Doctor.findOne({
+    let doctor: any = null;
+    if (targetDoctorId) {
+      doctor = await resolveDoctorByIdOrSlug(targetDoctorId, orgDoc?._id || null);
+      if (!doctor) {
+        throw createApiError("Doctor not found.", 404, "DOCTOR_NOT_FOUND");
+      }
+    } else if (orgDoc) {
+      doctor = await Doctor.findOne({
         organizationId: orgDoc._id,
         status: "ACTIVE",
         approvalStatus: { $nin: ["PENDING", "REJECTED"] },
-      })
-        .select("_id")
-        .lean();
-      if (firstActive) {
-        targetDoctorId = firstActive._id.toString();
-      }
+      });
     }
 
-    if (!targetDoctorId || !mongoose.Types.ObjectId.isValid(targetDoctorId)) {
-      throw createApiError("Doctor ID is required to schedule an appointment.", 400, "DOCTOR_REQUIRED");
-    }
-
-    const doctor = await Doctor.findById(targetDoctorId);
     if (!doctor) {
-      throw createApiError("Doctor not found.", 404, "DOCTOR_NOT_FOUND");
+      throw createApiError("Doctor ID is required to schedule an appointment.", 400, "DOCTOR_REQUIRED");
     }
     if (doctor.status !== "ACTIVE") {
       throw createApiError(
@@ -424,7 +423,7 @@ export class AppointmentBookingService {
     }
 
     if (doctor.organizationId && !orgDoc) {
-      orgDoc = await Organization.findById(doctor.organizationId);
+      orgDoc = await resolveOrganizationByIdOrSlug(doctor.organizationId);
       if (orgDoc && orgDoc.status !== "ACTIVE") {
         throw createApiError("Parent hospital is currently inactive and cannot accept appointments.", 403, "ORGANIZATION_INACTIVE");
       }
@@ -816,11 +815,13 @@ export class AppointmentBookingService {
     dateStr?: string;
     slotKey?: string;
   }) {
-    const doctor = await Doctor.findById(params.doctorId).lean();
+    const doctor = await resolveDoctorByIdOrSlug(params.doctorId, undefined, { lean: true });
     if (!doctor) {
       throw createApiError("Doctor not found.", 404, "DOCTOR_NOT_FOUND");
     }
-    const org = doctor.organizationId ? await Organization.findById(doctor.organizationId).lean() : null;
+    const org = doctor.organizationId
+      ? await resolveOrganizationByIdOrSlug(doctor.organizationId, { lean: true })
+      : null;
     const dateKey = normalizeDateKey(params.dateStr);
 
     const resolvedDay = await this.resolveDoctorSlotsForDate({
@@ -902,8 +903,8 @@ export class AppointmentBookingService {
       slotKey: params.slotKey,
     });
 
-    const { dateKey, activeSlotKey, currentServingToken } = summaryBefore;
-    const doctorObjId = new mongoose.Types.ObjectId(params.doctorId);
+    const { doctorId: resolvedDoctorId, dateKey, activeSlotKey, currentServingToken } = summaryBefore;
+    const doctorObjId = new mongoose.Types.ObjectId(resolvedDoctorId);
 
     // 1. Mark previously serving token as COMPLETED if still open and completeCurrent !== false
     if (currentServingToken > 0 && params.completeCurrent !== false) {
@@ -965,14 +966,14 @@ export class AppointmentBookingService {
         userRole: (params.actor.role as any) || "ONLY_DOCTOR",
         action: "OPD_QUEUE_NEXT_CALLED",
         entityType: "Doctor",
-        entityId: params.doctorId,
-        doctorId: params.doctorId,
+        entityId: resolvedDoctorId,
+        doctorId: resolvedDoctorId,
         details: { dateKey, slotKey: resolvedSlotKey, previousToken: currentServingToken, nextToken: nextServingToken },
       }).catch(() => {});
     }
 
     return this.getLiveQueueSummary({
-      doctorId: params.doctorId,
+      doctorId: resolvedDoctorId,
       dateStr: dateKey,
       slotKey: params.slotKey,
     });

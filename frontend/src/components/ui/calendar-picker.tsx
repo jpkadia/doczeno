@@ -246,10 +246,10 @@ export function CalendarPicker({
         onClick={() => !disabled && setIsOpen((prev) => !prev)}
         className={cn(
           "w-full flex items-center justify-between rounded-xl border transition-all h-10 shadow-2xs select-none",
-          "focus:outline-hidden focus:ring-2 focus:ring-[var(--theme-primary,var(--ring))]/30 focus:border-[var(--theme-primary,var(--input))]",
-          error ? "border-destructive focus:ring-destructive/20 focus:border-destructive" : "border-[var(--theme-card-border,var(--input))]",
+          "focus:outline-none focus:ring-2 focus:ring-[var(--theme-primary,hsl(var(--ring)/0.25))] focus:border-[var(--theme-primary,#1a76d1)]",
+          error ? "border-destructive focus:ring-destructive/20 focus:border-destructive" : "border-[var(--theme-card-border,hsl(var(--input)))]",
           disabled && "opacity-50 pointer-events-none bg-muted",
-          isOpen && "ring-2 ring-[var(--theme-primary,var(--ring))]/20"
+          isOpen && "ring-2 ring-[var(--theme-primary,hsl(var(--ring)/0.22))] border-[var(--theme-primary,#1a76d1)]"
         )}
         style={{
           backgroundColor: isDark ? (theme?.innerCardBgDark || "rgba(0, 0, 0, 0.2)") : "#ffffff",

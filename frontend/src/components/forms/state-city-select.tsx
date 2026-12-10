@@ -57,7 +57,7 @@ export function StateCitySelect({
             onCityChange("");
           }}
           className={cn(
-            "flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+            "flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1a76d1]/25 focus-visible:border-[#1a76d1] disabled:cursor-not-allowed disabled:opacity-50",
             countryError && "border-destructive ring-1 ring-destructive"
           )}
         >
@@ -90,7 +90,7 @@ export function StateCitySelect({
                 onCityChange("");
               }}
               className={cn(
-                "flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+                "flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1a76d1]/25 focus-visible:border-[#1a76d1] disabled:cursor-not-allowed disabled:opacity-50",
                 stateError && "border-destructive ring-1 ring-destructive"
               )}
             >
@@ -128,7 +128,7 @@ export function StateCitySelect({
               value={cityValue || ""}
               onChange={(e) => onCityChange(e.target.value)}
               className={cn(
-                "flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+                "flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1a76d1]/25 focus-visible:border-[#1a76d1] disabled:cursor-not-allowed disabled:opacity-50",
                 cityError && "border-destructive ring-1 ring-destructive"
               )}
             >

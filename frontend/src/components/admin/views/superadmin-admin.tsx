@@ -20,13 +20,21 @@ import {
   UserCheck,
   Power,
   ShieldCheck,
+  Mail,
+  KeyRound,
+  Eye,
+  EyeOff,
+  Save,
+  RotateCcw,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { AdminShell, NavItem } from "../admin-shell";
-import { Card, CardHeader, CardTitle, CardContent, CardDescription } from "@/components/ui/card";
+import { Card, CardHeader, CardTitle, CardContent, CardDescription, CardFooter } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Switch } from "@/components/ui/switch";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
   Dialog,
   DialogContent,
@@ -66,9 +74,14 @@ export interface SuperadminOrgItem {
     state: string;
   };
   phone?: string;
+  email?: string;
+  adminEmail?: string | null;
   isWebsiteChatbotEnabled?: boolean;
   isAdminChatbotEnabled?: boolean;
+  isFormBookingEnabled?: boolean;
   isChatbotBookingEnabled?: boolean;
+  isAppointmentTrackingBoxEnabled?: boolean;
+  isChatbotTrackingEnabled?: boolean;
   isAiRegenerateEnabled?: boolean;
   isVisibleInDoctorOnboarding?: boolean;
   createdAt: string;
@@ -78,13 +91,18 @@ export interface SuperadminDoctorItem {
   id: string;
   doctorName: string;
   slug: string;
+  email?: string;
+  adminEmail?: string | null;
   specialization: string;
   yearsOfExperience: number;
   status: "ACTIVE" | "INACTIVE" | "SUSPENDED";
   deactivatedByRole?: "SUPERADMIN" | "HOSPITAL_ADMIN" | null;
   isWebsiteChatbotEnabled?: boolean;
   isAdminChatbotEnabled?: boolean;
+  isFormBookingEnabled?: boolean;
   isChatbotBookingEnabled?: boolean;
+  isAppointmentTrackingBoxEnabled?: boolean;
+  isChatbotTrackingEnabled?: boolean;
   isAiRegenerateEnabled?: boolean;
   organizationId?: {
     id: string;
@@ -205,8 +223,152 @@ export function SuperadminAdmin({
     hospital: true,
     hospitalDoctor: true,
   });
+  const [savedOnboardingCategories, setSavedOnboardingCategories] = React.useState<{
+    portalEnabled: boolean;
+    onlyDoctor: boolean;
+    hospital: boolean;
+    hospitalDoctor: boolean;
+  }>({
+    portalEnabled: true,
+    onlyDoctor: true,
+    hospital: true,
+    hospitalDoctor: true,
+  });
   const [loadingCategories, setLoadingCategories] = React.useState(false);
-  const [savingCategoryKey, setSavingCategoryKey] = React.useState<string | null>(null);
+  const [isSavingCategories, setIsSavingCategories] = React.useState(false);
+
+  const [pendingOrgEdits, setPendingOrgEdits] = React.useState<
+    Record<
+      string,
+      Partial<
+        Pick<
+          SuperadminOrgItem,
+          | "isWebsiteChatbotEnabled"
+          | "isAdminChatbotEnabled"
+          | "isFormBookingEnabled"
+          | "isChatbotBookingEnabled"
+          | "isAppointmentTrackingBoxEnabled"
+          | "isChatbotTrackingEnabled"
+          | "isAiRegenerateEnabled"
+          | "isVisibleInDoctorOnboarding"
+        >
+      >
+    >
+  >({});
+  const [isSavingOrgEdits, setIsSavingOrgEdits] = React.useState(false);
+
+  const [pendingDoctorEdits, setPendingDoctorEdits] = React.useState<
+    Record<
+      string,
+      Partial<
+        Pick<
+          SuperadminDoctorItem,
+          | "isWebsiteChatbotEnabled"
+          | "isAdminChatbotEnabled"
+          | "isFormBookingEnabled"
+          | "isChatbotBookingEnabled"
+          | "isAppointmentTrackingBoxEnabled"
+          | "isChatbotTrackingEnabled"
+          | "isAiRegenerateEnabled"
+        >
+      >
+    >
+  >({});
+  const [isSavingDoctorEdits, setIsSavingDoctorEdits] = React.useState(false);
+
+  // Separate Global Website Controls (defaults for new websites + apply to all existing)
+  type GlobalWebsiteControlsState = {
+    isWebsiteChatbotEnabled: boolean;
+    isAdminChatbotEnabled: boolean;
+    isFormBookingEnabled: boolean;
+    isChatbotBookingEnabled: boolean;
+    isAppointmentTrackingBoxEnabled: boolean;
+    isChatbotTrackingEnabled: boolean;
+    isAiRegenerateEnabled: boolean;
+  };
+  const DEFAULT_GLOBAL_CONTROLS: GlobalWebsiteControlsState = {
+    isWebsiteChatbotEnabled: true,
+    isAdminChatbotEnabled: true,
+    isFormBookingEnabled: true,
+    isChatbotBookingEnabled: true,
+    isAppointmentTrackingBoxEnabled: true,
+    isChatbotTrackingEnabled: true,
+    isAiRegenerateEnabled: false,
+  };
+  const [globalControls, setGlobalControls] = React.useState<GlobalWebsiteControlsState>(DEFAULT_GLOBAL_CONTROLS);
+  const [savedGlobalControls, setSavedGlobalControls] = React.useState<GlobalWebsiteControlsState>(DEFAULT_GLOBAL_CONTROLS);
+  const [loadingGlobalControls, setLoadingGlobalControls] = React.useState(false);
+  const [isSavingGlobalControls, setIsSavingGlobalControls] = React.useState(false);
+
+  React.useEffect(() => {
+    async function loadGlobalControls() {
+      setLoadingGlobalControls(true);
+      try {
+        const res = await apiClient.get<{
+          success: boolean;
+          data?: { defaultWebsiteControls?: Partial<GlobalWebsiteControlsState> };
+        }>("/superadmin/settings/website-controls");
+        if (res?.success && res.data?.defaultWebsiteControls) {
+          const raw = res.data.defaultWebsiteControls;
+          const next: GlobalWebsiteControlsState = {
+            isWebsiteChatbotEnabled: raw.isWebsiteChatbotEnabled !== false,
+            isAdminChatbotEnabled: raw.isAdminChatbotEnabled !== false,
+            isFormBookingEnabled: raw.isFormBookingEnabled !== false,
+            isChatbotBookingEnabled: raw.isChatbotBookingEnabled !== false,
+            isAppointmentTrackingBoxEnabled: raw.isAppointmentTrackingBoxEnabled !== false,
+            isChatbotTrackingEnabled: raw.isChatbotTrackingEnabled !== false,
+            isAiRegenerateEnabled: raw.isAiRegenerateEnabled === true,
+          };
+          setGlobalControls(next);
+          setSavedGlobalControls(next);
+        }
+      } catch {
+        // Fallback to defaults
+      } finally {
+        setLoadingGlobalControls(false);
+      }
+    }
+    loadGlobalControls();
+  }, []);
+
+  const isGlobalControlsDirty =
+    JSON.stringify(globalControls) !== JSON.stringify(savedGlobalControls);
+
+  const handleSaveGlobalControls = async (applyToExisting: boolean) => {
+    setIsSavingGlobalControls(true);
+    try {
+      const res = await apiClient.patch<{
+        success: boolean;
+        message?: string;
+        data?: { defaultWebsiteControls?: GlobalWebsiteControlsState };
+      }>("/superadmin/settings/website-controls", {
+        ...globalControls,
+        applyToExisting,
+      });
+
+      const synced = res?.data?.defaultWebsiteControls || globalControls;
+      setGlobalControls(synced);
+      setSavedGlobalControls(synced);
+
+      if (applyToExisting) {
+        setOrganizations((prev) => prev.map((o) => ({ ...o, ...synced })));
+        setDoctors((prev) => prev.map((d) => ({ ...d, ...synced })));
+        setPendingOrgEdits({});
+        setPendingDoctorEdits({});
+      }
+
+      toast.success(
+        res?.message ||
+          (applyToExisting
+            ? "Defaults saved and applied to all existing websites, hospitals & doctors."
+            : "Global defaults saved for all newly created websites.")
+      );
+    } catch (err: any) {
+      toast.error(err?.response?.data?.error || err?.message || "Failed to update global controls");
+    } finally {
+      setIsSavingGlobalControls(false);
+    }
+  };
 
   React.useEffect(() => {
     async function loadCategories() {
@@ -225,12 +387,14 @@ export function SuperadminAdmin({
         }>("/superadmin/settings/onboarding-categories");
         if (res.success && res.data?.onboardingCategories) {
           const cats = res.data.onboardingCategories;
-          setOnboardingCategories({
+          const normalized = {
             portalEnabled: cats.portalEnabled !== false,
             onlyDoctor: cats.onlyDoctor !== false,
             hospital: cats.hospital !== false,
             hospitalDoctor: cats.hospitalDoctor !== false,
-          });
+          };
+          setOnboardingCategories(normalized);
+          setSavedOnboardingCategories(normalized);
         }
       } catch {
         // Fallback defaults
@@ -241,24 +405,33 @@ export function SuperadminAdmin({
     loadCategories();
   }, []);
 
-  const handleToggleOnboardingCategory = async (
+  const isCategoriesDirty = React.useMemo(
+    () =>
+      onboardingCategories.portalEnabled !== savedOnboardingCategories.portalEnabled ||
+      onboardingCategories.onlyDoctor !== savedOnboardingCategories.onlyDoctor ||
+      onboardingCategories.hospital !== savedOnboardingCategories.hospital ||
+      onboardingCategories.hospitalDoctor !== savedOnboardingCategories.hospitalDoctor,
+    [onboardingCategories, savedOnboardingCategories]
+  );
+
+  const handleStageOnboardingCategory = (
     key: "portalEnabled" | "onlyDoctor" | "hospital" | "hospitalDoctor",
-    label: string,
     checked: boolean
   ) => {
-    const previous = onboardingCategories;
-    const next = { ...onboardingCategories, [key]: checked };
-    setOnboardingCategories(next);
-    setSavingCategoryKey(key);
+    setOnboardingCategories((prev) => ({ ...prev, [key]: checked }));
+  };
+
+  const handleSaveOnboardingCategories = async () => {
+    setIsSavingCategories(true);
     try {
-      await apiClient.patch("/superadmin/settings/onboarding-categories", { [key]: checked });
-      toast.success(`${label} onboarding ${checked ? "enabled" : "disabled"} on the starting page.`);
+      await apiClient.patch("/superadmin/settings/onboarding-categories", onboardingCategories);
+      setSavedOnboardingCategories(onboardingCategories);
+      toast.success("Onboarding category visibility settings saved.");
     } catch (err: unknown) {
-      setOnboardingCategories(previous);
-      const msg = err instanceof Error ? err.message : "Failed to update category setting";
+      const msg = err instanceof Error ? err.message : "Failed to save onboarding category settings";
       toast.error(msg);
     } finally {
-      setSavingCategoryKey(null);
+      setIsSavingCategories(false);
     }
   };
 
@@ -282,6 +455,7 @@ export function SuperadminAdmin({
     { id: "organizations", label: "Hospitals & Clinics", icon: Building2, badge: String(organizations.length) },
     { id: "doctors", label: "All Doctors", icon: Stethoscope, badge: String(doctors.length) },
     { id: "custom-domains", label: "Custom Domains", icon: Globe, badge: `${usedCustomDomainsCount}/50` },
+    { id: "website-controls", label: "Global Feature Controls", icon: Power },
     { id: "settings", label: "Platform Information", icon: Info },
     { id: "admin-logs", label: "Admin Log", icon: ShieldCheck },
     { id: "gemini-api", label: "Gemini AI Analytics", icon: Cpu },
@@ -349,165 +523,401 @@ export function SuperadminAdmin({
     }
   };
 
-  const handleToggleOrgChatbot = React.useCallback(
-    async (
-      orgId: string,
-      field: "isWebsiteChatbotEnabled" | "isAdminChatbotEnabled" | "isChatbotBookingEnabled",
-      currentVal: boolean
+  const stageOrgSettingChange = React.useCallback(
+    (
+      org: SuperadminOrgItem,
+      field:
+        | "isWebsiteChatbotEnabled"
+        | "isAdminChatbotEnabled"
+        | "isFormBookingEnabled"
+        | "isChatbotBookingEnabled"
+        | "isAppointmentTrackingBoxEnabled"
+        | "isChatbotTrackingEnabled"
+        | "isAiRegenerateEnabled"
+        | "isVisibleInDoctorOnboarding",
+      nextVal: boolean
     ) => {
-      const newVal = !currentVal;
-      setOrganizations((prev) =>
-        prev.map((o) => (o.id === orgId ? { ...o, [field]: newVal } : o))
-      );
-      try {
-        await apiClient.patch(`/superadmin/organizations/${orgId}/chatbot-settings`, {
-          [field]: newVal,
-        });
-        const label =
-          field === "isWebsiteChatbotEnabled"
-            ? "Website Chatbot"
-            : field === "isAdminChatbotEnabled"
-            ? "Admin AI Copilot"
-            : "Book Appointment on Chatbot";
-        toast.success(
-          `${label} has been ${newVal ? "enabled" : "disabled"}${
-            !newVal ? " (also disabled for affiliated hospital doctors)" : ""
-          }.`
-        );
-      } catch (err: any) {
-        setOrganizations((prev) =>
-          prev.map((o) => (o.id === orgId ? { ...o, [field]: currentVal } : o))
-        );
-        toast.error(err?.response?.data?.error || "Failed to update chatbot settings");
-      }
+      const baseline =
+        field === "isAiRegenerateEnabled"
+          ? Boolean(org.isAiRegenerateEnabled)
+          : org[field] !== false;
+      setPendingOrgEdits((prev) => {
+        const nextMap = { ...prev };
+        const existingRow = { ...(nextMap[org.id] || {}) };
+        if (nextVal === baseline) {
+          delete existingRow[field];
+        } else {
+          existingRow[field] = nextVal;
+        }
+        if (Object.keys(existingRow).length === 0) {
+          delete nextMap[org.id];
+        } else {
+          nextMap[org.id] = existingRow;
+        }
+        return nextMap;
+      });
     },
     []
   );
 
-  const handleToggleOrgOnboardingVisibility = React.useCallback(
-    async (orgId: string, currentVal: boolean) => {
-      const newVal = !currentVal;
-      setOrganizations((prev) =>
-        prev.map((o) =>
-          o.id === orgId ? { ...o, isVisibleInDoctorOnboarding: newVal } : o
-        )
-      );
-      try {
-        await apiClient.patch(
-          `/superadmin/organizations/${orgId}/doctor-onboarding-visibility`,
-          { isVisibleInDoctorOnboarding: newVal }
-        );
-        toast.success(
-          `Hospital ${newVal ? "is now visible" : "is now hidden"} in the Hospital Doctor onboarding form.`
-        );
-      } catch (err: any) {
-        setOrganizations((prev) =>
-          prev.map((o) =>
-            o.id === orgId ? { ...o, isVisibleInDoctorOnboarding: currentVal } : o
-          )
-        );
-        toast.error(err?.response?.data?.error || "Failed to update doctor form visibility");
+  const handleSavePendingOrgEdits = async () => {
+    const entries = Object.entries(pendingOrgEdits);
+    if (entries.length === 0) return;
+    setIsSavingOrgEdits(true);
+    try {
+      for (const [orgId, patch] of entries) {
+        const chatbotPatch: Record<string, boolean> = {};
+        if (patch.isWebsiteChatbotEnabled !== undefined) {
+          chatbotPatch.isWebsiteChatbotEnabled = patch.isWebsiteChatbotEnabled;
+        }
+        if (patch.isAdminChatbotEnabled !== undefined) {
+          chatbotPatch.isAdminChatbotEnabled = patch.isAdminChatbotEnabled;
+        }
+        if (patch.isFormBookingEnabled !== undefined) {
+          chatbotPatch.isFormBookingEnabled = patch.isFormBookingEnabled;
+        }
+        if (patch.isChatbotBookingEnabled !== undefined) {
+          chatbotPatch.isChatbotBookingEnabled = patch.isChatbotBookingEnabled;
+        }
+        if (patch.isAppointmentTrackingBoxEnabled !== undefined) {
+          chatbotPatch.isAppointmentTrackingBoxEnabled = patch.isAppointmentTrackingBoxEnabled;
+        }
+        if (patch.isChatbotTrackingEnabled !== undefined) {
+          chatbotPatch.isChatbotTrackingEnabled = patch.isChatbotTrackingEnabled;
+        }
+        if (Object.keys(chatbotPatch).length > 0) {
+          await apiClient.patch(`/superadmin/organizations/${orgId}/chatbot-settings`, chatbotPatch);
+        }
+        if (patch.isVisibleInDoctorOnboarding !== undefined) {
+          await apiClient.patch(`/superadmin/organizations/${orgId}/doctor-onboarding-visibility`, {
+            isVisibleInDoctorOnboarding: patch.isVisibleInDoctorOnboarding,
+          });
+        }
+        if (patch.isAiRegenerateEnabled !== undefined) {
+          await apiClient.patch(`/superadmin/organizations/${orgId}/ai-regenerate-settings`, {
+            isAiRegenerateEnabled: patch.isAiRegenerateEnabled,
+          });
+        }
       }
-    },
-    []
-  );
 
-  const handleToggleOrgAiRegenerate = React.useCallback(
-    async (orgId: string, currentVal: boolean) => {
-      const newVal = !currentVal;
       setOrganizations((prev) =>
-        prev.map((o) =>
-          o.id === orgId ? { ...o, isAiRegenerateEnabled: newVal } : o
-        )
+        prev.map((o) => (pendingOrgEdits[o.id] ? { ...o, ...pendingOrgEdits[o.id] } : o))
       );
       setDoctors((prev) =>
-        prev.map((d) =>
-          d.organizationId?.id === orgId ? { ...d, isAiRegenerateEnabled: newVal } : d
-        )
+        prev.map((d) => {
+          const orgPatch = d.organizationId?.id ? pendingOrgEdits[d.organizationId.id] : undefined;
+          if (!orgPatch) return d;
+          const nextDoc = { ...d };
+          if (orgPatch.isAiRegenerateEnabled !== undefined) {
+            nextDoc.isAiRegenerateEnabled = orgPatch.isAiRegenerateEnabled;
+          }
+          if (orgPatch.isFormBookingEnabled === false) nextDoc.isFormBookingEnabled = false;
+          if (orgPatch.isChatbotBookingEnabled === false) nextDoc.isChatbotBookingEnabled = false;
+          if (orgPatch.isAppointmentTrackingBoxEnabled === false) nextDoc.isAppointmentTrackingBoxEnabled = false;
+          if (orgPatch.isChatbotTrackingEnabled === false) nextDoc.isChatbotTrackingEnabled = false;
+          if (orgPatch.isWebsiteChatbotEnabled === false) nextDoc.isWebsiteChatbotEnabled = false;
+          if (orgPatch.isAdminChatbotEnabled === false) nextDoc.isAdminChatbotEnabled = false;
+          return nextDoc;
+        })
       );
-      try {
-        await apiClient.patch(
-          `/superadmin/organizations/${orgId}/ai-regenerate-settings`,
-          { isAiRegenerateEnabled: newVal }
-        );
-        toast.success(
-          `AI Content Regeneration ${newVal ? "enabled" : "disabled"} for hospital and its affiliated doctors.`
-        );
-      } catch (err: any) {
-        setOrganizations((prev) =>
-          prev.map((o) =>
-            o.id === orgId ? { ...o, isAiRegenerateEnabled: currentVal } : o
-          )
-        );
-        setDoctors((prev) =>
-          prev.map((d) =>
-            d.organizationId?.id === orgId ? { ...d, isAiRegenerateEnabled: currentVal } : d
-          )
-        );
-        toast.error(err?.response?.data?.error || "Failed to update AI Regeneration setting");
-      }
-    },
-    []
-  );
+      setPendingOrgEdits({});
+      toast.success(`Saved feature & chatbot settings for ${entries.length} hospital(s).`);
+    } catch (err: any) {
+      toast.error(err?.response?.data?.error || err?.message || "Failed to save hospital changes");
+    } finally {
+      setIsSavingOrgEdits(false);
+    }
+  };
 
-  const handleToggleDoctorAiRegenerate = React.useCallback(
-    async (doctorId: string, currentVal: boolean) => {
-      const newVal = !currentVal;
-      setDoctors((prev) =>
-        prev.map((d) =>
-          d.id === doctorId ? { ...d, isAiRegenerateEnabled: newVal } : d
-        )
-      );
-      try {
-        await apiClient.patch(
-          `/superadmin/doctors/${doctorId}/ai-regenerate-settings`,
-          { isAiRegenerateEnabled: newVal }
-        );
-        toast.success(
-          `AI Content Regeneration ${newVal ? "enabled" : "disabled"} for doctor.`
-        );
-      } catch (err: any) {
-        setDoctors((prev) =>
-          prev.map((d) =>
-            d.id === doctorId ? { ...d, isAiRegenerateEnabled: currentVal } : d
-          )
-        );
-        toast.error(err?.response?.data?.error || err?.message || "Failed to update AI Regeneration setting");
-      }
-    },
-    []
-  );
-
-  const handleToggleDoctorChatbot = React.useCallback(
-    async (
-      doctorId: string,
-      field: "isWebsiteChatbotEnabled" | "isAdminChatbotEnabled" | "isChatbotBookingEnabled",
-      currentVal: boolean
+  const stageDoctorSettingChange = React.useCallback(
+    (
+      doc: SuperadminDoctorItem,
+      field:
+        | "isWebsiteChatbotEnabled"
+        | "isAdminChatbotEnabled"
+        | "isFormBookingEnabled"
+        | "isChatbotBookingEnabled"
+        | "isAppointmentTrackingBoxEnabled"
+        | "isChatbotTrackingEnabled"
+        | "isAiRegenerateEnabled",
+      nextVal: boolean
     ) => {
-      const newVal = !currentVal;
-      setDoctors((prev) =>
-        prev.map((d) => (d.id === doctorId ? { ...d, [field]: newVal } : d))
-      );
-      try {
-        await apiClient.patch(`/superadmin/doctors/${doctorId}/chatbot-settings`, {
-          [field]: newVal,
-        });
-        const label =
-          field === "isWebsiteChatbotEnabled"
-            ? "Website Chatbot"
-            : field === "isAdminChatbotEnabled"
-            ? "Admin AI Copilot"
-            : "Book Appointment on Chatbot";
-        toast.success(`${label} has been ${newVal ? "enabled" : "disabled"}.`);
-      } catch (err: any) {
-        setDoctors((prev) =>
-          prev.map((d) => (d.id === doctorId ? { ...d, [field]: currentVal } : d))
-        );
-        toast.error(err?.response?.data?.error || err?.message || "Failed to update chatbot settings");
-      }
+      const baseline =
+        field === "isAiRegenerateEnabled"
+          ? Boolean(doc.isAiRegenerateEnabled)
+          : doc[field] !== false;
+      setPendingDoctorEdits((prev) => {
+        const nextMap = { ...prev };
+        const existingRow = { ...(nextMap[doc.id] || {}) };
+        if (nextVal === baseline) {
+          delete existingRow[field];
+        } else {
+          existingRow[field] = nextVal;
+        }
+        if (Object.keys(existingRow).length === 0) {
+          delete nextMap[doc.id];
+        } else {
+          nextMap[doc.id] = existingRow;
+        }
+        return nextMap;
+      });
     },
     []
   );
+
+  const handleSavePendingDoctorEdits = async () => {
+    const entries = Object.entries(pendingDoctorEdits);
+    if (entries.length === 0) return;
+    setIsSavingDoctorEdits(true);
+    try {
+      for (const [doctorId, patch] of entries) {
+        const chatbotPatch: Record<string, boolean> = {};
+        if (patch.isWebsiteChatbotEnabled !== undefined) {
+          chatbotPatch.isWebsiteChatbotEnabled = patch.isWebsiteChatbotEnabled;
+        }
+        if (patch.isAdminChatbotEnabled !== undefined) {
+          chatbotPatch.isAdminChatbotEnabled = patch.isAdminChatbotEnabled;
+        }
+        if (patch.isFormBookingEnabled !== undefined) {
+          chatbotPatch.isFormBookingEnabled = patch.isFormBookingEnabled;
+        }
+        if (patch.isChatbotBookingEnabled !== undefined) {
+          chatbotPatch.isChatbotBookingEnabled = patch.isChatbotBookingEnabled;
+        }
+        if (patch.isAppointmentTrackingBoxEnabled !== undefined) {
+          chatbotPatch.isAppointmentTrackingBoxEnabled = patch.isAppointmentTrackingBoxEnabled;
+        }
+        if (patch.isChatbotTrackingEnabled !== undefined) {
+          chatbotPatch.isChatbotTrackingEnabled = patch.isChatbotTrackingEnabled;
+        }
+        if (Object.keys(chatbotPatch).length > 0) {
+          await apiClient.patch(`/superadmin/doctors/${doctorId}/chatbot-settings`, chatbotPatch);
+        }
+        if (patch.isAiRegenerateEnabled !== undefined) {
+          await apiClient.patch(`/superadmin/doctors/${doctorId}/ai-regenerate-settings`, {
+            isAiRegenerateEnabled: patch.isAiRegenerateEnabled,
+          });
+        }
+      }
+
+      setDoctors((prev) =>
+        prev.map((d) => (pendingDoctorEdits[d.id] ? { ...d, ...pendingDoctorEdits[d.id] } : d))
+      );
+      setPendingDoctorEdits({});
+      toast.success(`Saved feature & chatbot settings for ${entries.length} doctor(s).`);
+    } catch (err: any) {
+      toast.error(err?.response?.data?.error || err?.message || "Failed to save doctor changes");
+    } finally {
+      setIsSavingDoctorEdits(false);
+    }
+  };
+
+  // Superadmin Admin Credentials Modal State & Handlers (Admin Login Email + Admin Password)
+  const [adminAccessTarget, setAdminAccessTarget] = React.useState<{
+    type: "org" | "doctor";
+    id: string;
+    name: string;
+    slug: string;
+    currentAdminEmail: string | null;
+    mode: "email" | "password";
+  } | null>(null);
+  const [editAdminEmail, setEditAdminEmail] = React.useState("");
+  const [newAdminPassword, setNewAdminPassword] = React.useState("");
+  const [confirmAdminPassword, setConfirmAdminPassword] = React.useState("");
+  const [showNewPassword, setShowNewPassword] = React.useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = React.useState(false);
+  const [isSavingAdminAccess, setIsSavingAdminAccess] = React.useState(false);
+  const [adminAccessError, setAdminAccessError] = React.useState<string | null>(null);
+
+  const openAdminAccessModal = React.useCallback(
+    (
+      params: {
+        type: "org" | "doctor";
+        id: string;
+        name: string;
+        slug: string;
+        adminEmail?: string | null;
+      },
+      mode: "email" | "password"
+    ) => {
+      const initialAdmin = (params.adminEmail || "").trim().toLowerCase();
+      setAdminAccessTarget({
+        type: params.type,
+        id: params.id,
+        name: params.name,
+        slug: params.slug,
+        currentAdminEmail: initialAdmin || null,
+        mode,
+      });
+      setEditAdminEmail(initialAdmin);
+      setEmailOtpSentTo(null);
+      setEmailOtpCode("");
+      setIsSendingEmailOtp(false);
+      setNewAdminPassword("");
+      setConfirmAdminPassword("");
+      setShowNewPassword(false);
+      setShowConfirmPassword(false);
+      setAdminAccessError(null);
+    },
+    []
+  );
+
+  const [emailOtpSentTo, setEmailOtpSentTo] = React.useState<string | null>(null);
+  const [emailOtpCode, setEmailOtpCode] = React.useState("");
+  const [isSendingEmailOtp, setIsSendingEmailOtp] = React.useState(false);
+
+  const handleSendAdminEmailOtp = async () => {
+    if (!adminAccessTarget) return;
+    if (!adminAccessTarget.currentAdminEmail) {
+      setAdminAccessError("No admin login user is linked to this profile.");
+      return;
+    }
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    const cleanAdmin = editAdminEmail.trim().toLowerCase();
+    if (!cleanAdmin || !emailRegex.test(cleanAdmin)) {
+      setAdminAccessError("Please enter a valid new admin login email address.");
+      return;
+    }
+    if (cleanAdmin === adminAccessTarget.currentAdminEmail) {
+      setAdminAccessError("Please enter a new email address different from the current login email.");
+      return;
+    }
+
+    const baseEndpoint =
+      adminAccessTarget.type === "org"
+        ? `/superadmin/organizations/${adminAccessTarget.id}`
+        : `/superadmin/doctors/${adminAccessTarget.id}`;
+
+    setIsSendingEmailOtp(true);
+    setAdminAccessError(null);
+    try {
+      const res = await apiClient.post<{ success: boolean; message?: string }>(
+        `${baseEndpoint}/email/send-otp`,
+        { adminEmail: cleanAdmin }
+      );
+      setEmailOtpSentTo(cleanAdmin);
+      setEmailOtpCode("");
+      toast.success(res.message || `Verification OTP sent to ${cleanAdmin}.`);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to send verification OTP.";
+      setAdminAccessError(msg);
+      toast.error(msg);
+    } finally {
+      setIsSendingEmailOtp(false);
+    }
+  };
+
+  const handleSaveAdminAccess = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminAccessTarget) return;
+
+    if (!adminAccessTarget.currentAdminEmail) {
+      setAdminAccessError("No admin login user is linked to this profile.");
+      return;
+    }
+
+    const baseEndpoint =
+      adminAccessTarget.type === "org"
+        ? `/superadmin/organizations/${adminAccessTarget.id}`
+        : `/superadmin/doctors/${adminAccessTarget.id}`;
+
+    if (adminAccessTarget.mode === "email") {
+      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+      const cleanAdmin = editAdminEmail.trim().toLowerCase();
+      if (!cleanAdmin || !emailRegex.test(cleanAdmin)) {
+        setAdminAccessError("Please enter a valid admin login email address.");
+        return;
+      }
+      if (emailOtpSentTo !== cleanAdmin) {
+        await handleSendAdminEmailOtp();
+        return;
+      }
+      const cleanOtp = emailOtpCode.trim();
+      if (!/^\d{6}$/.test(cleanOtp)) {
+        setAdminAccessError("Please enter the 6-digit OTP sent to the new admin email.");
+        return;
+      }
+
+      setIsSavingAdminAccess(true);
+      setAdminAccessError(null);
+
+      try {
+        const res = await apiClient.patch<{
+          success: boolean;
+          message?: string;
+          data?: { adminEmail?: string };
+        }>(`${baseEndpoint}/email`, { adminEmail: cleanAdmin, otp: cleanOtp });
+
+        const updatedAdmin = res.data?.adminEmail || cleanAdmin;
+
+        if (adminAccessTarget.type === "org") {
+          setOrganizations((prev) =>
+            prev.map((o) =>
+              o.id === adminAccessTarget.id ? { ...o, adminEmail: updatedAdmin } : o
+            )
+          );
+        } else {
+          setDoctors((prev) =>
+            prev.map((d) =>
+              d.id === adminAccessTarget.id ? { ...d, adminEmail: updatedAdmin } : d
+            )
+          );
+        }
+
+        toast.success(res.message || `Admin login email updated for ${adminAccessTarget.name}.`);
+        setAdminAccessTarget(null);
+      } catch (err: unknown) {
+        const msg =
+          err instanceof Error ? err.message : "Failed to update admin login email.";
+        setAdminAccessError(msg);
+        toast.error(msg);
+      } finally {
+        setIsSavingAdminAccess(false);
+      }
+      return;
+    }
+
+    // Password reset mode
+    if (
+      newAdminPassword.length < 6 ||
+      !/[A-Z]/.test(newAdminPassword) ||
+      !/[0-9]/.test(newAdminPassword) ||
+      !/[^A-Za-z0-9]/.test(newAdminPassword)
+    ) {
+      setAdminAccessError(
+        "Password must be at least 6 characters and include 1 uppercase letter, 1 number, and 1 special symbol."
+      );
+      return;
+    }
+    if (newAdminPassword !== confirmAdminPassword) {
+      setAdminAccessError("Password and Confirm Password must match.");
+      return;
+    }
+
+    setIsSavingAdminAccess(true);
+    setAdminAccessError(null);
+
+    try {
+      const res = await apiClient.patch<{
+        success: boolean;
+        message?: string;
+      }>(`${baseEndpoint}/password`, {
+        newPassword: newAdminPassword,
+        confirmPassword: confirmAdminPassword,
+      });
+
+      toast.success(res.message || `Admin password updated for ${adminAccessTarget.name}.`);
+      setAdminAccessTarget(null);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error ? err.message : "Failed to update admin password.";
+      setAdminAccessError(msg);
+      toast.error(msg);
+    } finally {
+      setIsSavingAdminAccess(false);
+    }
+  };
 
   // Superadmin Authority: Permanent Delete Modal State & Handler
   const [deleteTarget, setDeleteTarget] = React.useState<{
@@ -606,6 +1016,28 @@ export function SuperadminAdmin({
         ),
       },
       {
+        key: "adminEmail",
+        header: "Admin Email",
+        accessorFn: (org) => org.adminEmail || "",
+        cell: (org) => {
+          const loginEmail = org.adminEmail || "Not linked";
+          return (
+            <div className="max-w-[200px]">
+              <div
+                className={cn(
+                  "flex items-center gap-1 text-xs truncate",
+                  org.adminEmail ? "text-slate-700" : "text-slate-400 italic"
+                )}
+                title={`Admin Login Email: ${loginEmail}`}
+              >
+                <Mail className="h-3 w-3 text-slate-400 shrink-0" />
+                <span className="truncate font-medium">{loginEmail}</span>
+              </div>
+            </div>
+          );
+        },
+      },
+      {
         key: "location",
         header: "Location",
         accessorFn: (org) => `${org.address?.city || ""}, ${org.address?.state || ""}`,
@@ -636,20 +1068,22 @@ export function SuperadminAdmin({
         header: "Web Chatbot",
         sortable: false,
         cell: (org) => {
-          const isEnabled = org.isWebsiteChatbotEnabled !== false;
+          const pending = pendingOrgEdits[org.id]?.isWebsiteChatbotEnabled;
+          const isEnabled = pending !== undefined ? pending : org.isWebsiteChatbotEnabled !== false;
+          const isModified = pending !== undefined;
           return (
             <div className="flex items-center gap-1.5">
               <Switch
                 checked={isEnabled}
-                onCheckedChange={() =>
-                  handleToggleOrgChatbot(org.id, "isWebsiteChatbotEnabled", isEnabled)
+                onCheckedChange={(checked) =>
+                  stageOrgSettingChange(org, "isWebsiteChatbotEnabled", checked)
                 }
-                title={`Click to ${isEnabled ? "turn OFF" : "turn ON"} Website AI Chatbot`}
+                title={`Click to ${isEnabled ? "turn OFF" : "turn ON"} Website AI Chatbot (click Save Changes to apply)`}
               />
               <span
                 className={cn(
                   "text-[10px] font-bold uppercase",
-                  isEnabled ? "text-emerald-600" : "text-slate-400"
+                  isModified ? "text-amber-600" : isEnabled ? "text-emerald-600" : "text-slate-400"
                 )}
               >
                 {isEnabled ? "ON" : "OFF"}
@@ -663,20 +1097,51 @@ export function SuperadminAdmin({
         header: "Admin Copilot",
         sortable: false,
         cell: (org) => {
-          const isEnabled = org.isAdminChatbotEnabled !== false;
+          const pending = pendingOrgEdits[org.id]?.isAdminChatbotEnabled;
+          const isEnabled = pending !== undefined ? pending : org.isAdminChatbotEnabled !== false;
+          const isModified = pending !== undefined;
           return (
             <div className="flex items-center gap-1.5">
               <Switch
                 checked={isEnabled}
-                onCheckedChange={() =>
-                  handleToggleOrgChatbot(org.id, "isAdminChatbotEnabled", isEnabled)
+                onCheckedChange={(checked) =>
+                  stageOrgSettingChange(org, "isAdminChatbotEnabled", checked)
                 }
-                title={`Click to ${isEnabled ? "turn OFF" : "turn ON"} Admin AI Copilot`}
+                title={`Click to ${isEnabled ? "turn OFF" : "turn ON"} Admin AI Copilot (click Save Changes to apply)`}
               />
               <span
                 className={cn(
                   "text-[10px] font-bold uppercase",
-                  isEnabled ? "text-emerald-600" : "text-slate-400"
+                  isModified ? "text-amber-600" : isEnabled ? "text-emerald-600" : "text-slate-400"
+                )}
+              >
+                {isEnabled ? "ON" : "OFF"}
+              </span>
+            </div>
+          );
+        },
+      },
+      {
+        key: "isFormBookingEnabled",
+        header: "Form Book",
+        sortable: false,
+        cell: (org) => {
+          const pending = pendingOrgEdits[org.id]?.isFormBookingEnabled;
+          const isEnabled = pending !== undefined ? pending : org.isFormBookingEnabled !== false;
+          const isModified = pending !== undefined;
+          return (
+            <div className="flex items-center gap-1.5">
+              <Switch
+                checked={isEnabled}
+                onCheckedChange={(checked) =>
+                  stageOrgSettingChange(org, "isFormBookingEnabled", checked)
+                }
+                title={`Click to ${isEnabled ? "turn OFF" : "turn ON"} Website Booking Form (when OFF, Call & WhatsApp popup opens)`}
+              />
+              <span
+                className={cn(
+                  "text-[10px] font-bold uppercase",
+                  isModified ? "text-amber-600" : isEnabled ? "text-emerald-600" : "text-rose-500"
                 )}
               >
                 {isEnabled ? "ON" : "OFF"}
@@ -690,20 +1155,81 @@ export function SuperadminAdmin({
         header: "Chat Booking",
         sortable: false,
         cell: (org) => {
-          const isEnabled = org.isChatbotBookingEnabled !== false;
+          const pending = pendingOrgEdits[org.id]?.isChatbotBookingEnabled;
+          const isEnabled = pending !== undefined ? pending : org.isChatbotBookingEnabled !== false;
+          const isModified = pending !== undefined;
           return (
             <div className="flex items-center gap-1.5">
               <Switch
                 checked={isEnabled}
-                onCheckedChange={() =>
-                  handleToggleOrgChatbot(org.id, "isChatbotBookingEnabled", isEnabled)
+                onCheckedChange={(checked) =>
+                  stageOrgSettingChange(org, "isChatbotBookingEnabled", checked)
                 }
-                title={`Click to ${isEnabled ? "turn OFF" : "turn ON"} Book Appointment on Chatbot (also affects hospital doctors)`}
+                title={`Click to ${isEnabled ? "turn OFF" : "turn ON"} Book Appointment on Chatbot (click Save Changes to apply)`}
               />
               <span
                 className={cn(
                   "text-[10px] font-bold uppercase",
-                  isEnabled ? "text-emerald-600" : "text-rose-500"
+                  isModified ? "text-amber-600" : isEnabled ? "text-emerald-600" : "text-rose-500"
+                )}
+              >
+                {isEnabled ? "ON" : "OFF"}
+              </span>
+            </div>
+          );
+        },
+      },
+      {
+        key: "isAppointmentTrackingBoxEnabled",
+        header: "Track Box",
+        sortable: false,
+        cell: (org) => {
+          const pending = pendingOrgEdits[org.id]?.isAppointmentTrackingBoxEnabled;
+          const isEnabled =
+            pending !== undefined ? pending : org.isAppointmentTrackingBoxEnabled !== false;
+          const isModified = pending !== undefined;
+          return (
+            <div className="flex items-center gap-1.5">
+              <Switch
+                checked={isEnabled}
+                onCheckedChange={(checked) =>
+                  stageOrgSettingChange(org, "isAppointmentTrackingBoxEnabled", checked)
+                }
+                title={`Click to ${isEnabled ? "hide" : "show"} Appointment Status box on website`}
+              />
+              <span
+                className={cn(
+                  "text-[10px] font-bold uppercase",
+                  isModified ? "text-amber-600" : isEnabled ? "text-emerald-600" : "text-rose-500"
+                )}
+              >
+                {isEnabled ? "ON" : "OFF"}
+              </span>
+            </div>
+          );
+        },
+      },
+      {
+        key: "isChatbotTrackingEnabled",
+        header: "Chat Track",
+        sortable: false,
+        cell: (org) => {
+          const pending = pendingOrgEdits[org.id]?.isChatbotTrackingEnabled;
+          const isEnabled = pending !== undefined ? pending : org.isChatbotTrackingEnabled !== false;
+          const isModified = pending !== undefined;
+          return (
+            <div className="flex items-center gap-1.5">
+              <Switch
+                checked={isEnabled}
+                onCheckedChange={(checked) =>
+                  stageOrgSettingChange(org, "isChatbotTrackingEnabled", checked)
+                }
+                title={`Click to ${isEnabled ? "turn OFF" : "turn ON"} Appointment Tracking on Public Chatbot`}
+              />
+              <span
+                className={cn(
+                  "text-[10px] font-bold uppercase",
+                  isModified ? "text-amber-600" : isEnabled ? "text-emerald-600" : "text-rose-500"
                 )}
               >
                 {isEnabled ? "ON" : "OFF"}
@@ -717,22 +1243,24 @@ export function SuperadminAdmin({
         header: "AI Regen",
         sortable: false,
         cell: (org) => {
-          const isEnabled = Boolean(org.isAiRegenerateEnabled);
+          const pending = pendingOrgEdits[org.id]?.isAiRegenerateEnabled;
+          const isEnabled = pending !== undefined ? pending : Boolean(org.isAiRegenerateEnabled);
+          const isModified = pending !== undefined;
           return (
             <div
               className="flex items-center gap-1.5"
-              title={`Click to ${isEnabled ? "turn OFF" : "turn ON"} AI Content Regeneration for this hospital & its doctors`}
+              title={`Click to ${isEnabled ? "turn OFF" : "turn ON"} AI Content Regeneration (click Save Changes to apply)`}
             >
               <Switch
                 checked={isEnabled}
-                onCheckedChange={() =>
-                  handleToggleOrgAiRegenerate(org.id, isEnabled)
+                onCheckedChange={(checked) =>
+                  stageOrgSettingChange(org, "isAiRegenerateEnabled", checked)
                 }
               />
               <span
                 className={cn(
                   "text-[10px] font-bold uppercase",
-                  isEnabled ? "text-emerald-600" : "text-slate-400"
+                  isModified ? "text-amber-600" : isEnabled ? "text-emerald-600" : "text-slate-400"
                 )}
               >
                 {isEnabled ? "ON" : "OFF"}
@@ -746,22 +1274,29 @@ export function SuperadminAdmin({
         header: "Doc Form",
         sortable: false,
         cell: (org) => {
-          const isVisible = org.isVisibleInDoctorOnboarding !== false;
+          const pending = pendingOrgEdits[org.id]?.isVisibleInDoctorOnboarding;
+          const isVisible =
+            pending !== undefined ? pending : org.isVisibleInDoctorOnboarding !== false;
+          const isModified = pending !== undefined;
           return (
             <div
               className="flex items-center gap-1.5"
-              title={`Click to ${isVisible ? "HIDE from" : "SHOW in"} Hospital Doctor website creation form`}
+              title={`Click to ${isVisible ? "HIDE from" : "SHOW in"} Hospital Doctor onboarding form (click Save Changes to apply)`}
             >
               <Switch
                 checked={isVisible}
-                onCheckedChange={() =>
-                  handleToggleOrgOnboardingVisibility(org.id, isVisible)
+                onCheckedChange={(checked) =>
+                  stageOrgSettingChange(org, "isVisibleInDoctorOnboarding", checked)
                 }
               />
               <span
                 className={cn(
                   "text-[10px] font-bold uppercase",
-                  isVisible ? "text-emerald-600" : "text-amber-600"
+                  isModified
+                    ? "text-amber-600"
+                    : isVisible
+                    ? "text-emerald-600"
+                    : "text-amber-600"
                 )}
               >
                 {isVisible ? "Visible" : "Hidden"}
@@ -777,6 +1312,48 @@ export function SuperadminAdmin({
         headerClassName: "text-right",
         cell: (org) => (
           <div className="flex items-center justify-end gap-1.5 whitespace-nowrap">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() =>
+                openAdminAccessModal(
+                  {
+                    type: "org",
+                    id: org.id,
+                    name: org.name,
+                    slug: org.slug,
+                    adminEmail: org.adminEmail,
+                  },
+                  "email"
+                )
+              }
+              className="text-[10px] h-7 px-2 font-medium rounded-lg text-slate-700 border-slate-200 hover:bg-slate-50 flex items-center gap-1 shadow-2xs"
+              title="Change Hospital Admin Login Email"
+            >
+              <Mail className="h-3 w-3 text-slate-600" />
+              <span>Email</span>
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() =>
+                openAdminAccessModal(
+                  {
+                    type: "org",
+                    id: org.id,
+                    name: org.name,
+                    slug: org.slug,
+                    adminEmail: org.adminEmail,
+                  },
+                  "password"
+                )
+              }
+              className="text-[10px] h-7 px-2 font-medium rounded-lg text-slate-700 border-slate-200 hover:bg-slate-50 flex items-center gap-1 shadow-2xs"
+              title="Change Hospital Admin Password"
+            >
+              <KeyRound className="h-3 w-3 text-slate-600" />
+              <span>Password</span>
+            </Button>
             <Button
               size="sm"
               variant="outline"
@@ -836,7 +1413,7 @@ export function SuperadminAdmin({
         ),
       },
     ],
-    [formatUrl, handleToggleOrgChatbot, handleToggleOrgOnboardingVisibility, handleToggleOrgAiRegenerate, downloadingTarget]
+    [formatUrl, pendingOrgEdits, stageOrgSettingChange, downloadingTarget, openAdminAccessModal]
   );
 
   // Data Table Columns: Doctors
@@ -890,6 +1467,28 @@ export function SuperadminAdmin({
           ),
       },
       {
+        key: "adminEmail",
+        header: "Admin Email",
+        accessorFn: (doc) => doc.adminEmail || "",
+        cell: (doc) => {
+          const loginEmail = doc.adminEmail || "Not linked";
+          return (
+            <div className="max-w-[200px]">
+              <div
+                className={cn(
+                  "flex items-center gap-1 text-xs truncate",
+                  doc.adminEmail ? "text-slate-700" : "text-slate-400 italic"
+                )}
+                title={`Admin Login Email: ${loginEmail}`}
+              >
+                <Mail className="h-3 w-3 text-slate-400 shrink-0" />
+                <span className="truncate font-medium">{loginEmail}</span>
+              </div>
+            </div>
+          );
+        },
+      },
+      {
         key: "status",
         header: "Status",
         cell: (doc) => (
@@ -920,32 +1519,83 @@ export function SuperadminAdmin({
             ? organizations.find((o) => o.id === doc.organizationId?.id)
             : undefined;
           const isParentDisabled = Boolean(parentOrg && parentOrg.isWebsiteChatbotEnabled === false);
-          const isOwnEnabled = doc.isWebsiteChatbotEnabled !== false;
+          const pending = pendingDoctorEdits[doc.id]?.isWebsiteChatbotEnabled;
+          const isOwnEnabled = pending !== undefined ? pending : doc.isWebsiteChatbotEnabled !== false;
           const effectiveEnabled = !isParentDisabled && isOwnEnabled;
+          const isModified = pending !== undefined;
           return (
             <div
               className="flex items-center gap-1.5"
               title={
                 isParentDisabled
                   ? `Disabled by parent hospital (${parentOrg?.name || "Hospital"})`
-                  : `Click to ${isOwnEnabled ? "turn OFF" : "turn ON"} Website AI Chatbot`
+                  : `Click to ${isOwnEnabled ? "turn OFF" : "turn ON"} Website AI Chatbot (click Save Changes to apply)`
               }
             >
               <Switch
                 checked={effectiveEnabled}
                 disabled={isParentDisabled}
-                onCheckedChange={() =>
-                  handleToggleDoctorChatbot(doc.id, "isWebsiteChatbotEnabled", isOwnEnabled)
+                onCheckedChange={(checked) =>
+                  stageDoctorSettingChange(doc, "isWebsiteChatbotEnabled", checked)
                 }
               />
               <span
                 className={cn(
                   "text-[10px] font-bold uppercase",
-                  effectiveEnabled
+                  isModified
+                    ? "text-amber-600"
+                    : effectiveEnabled
                     ? "text-emerald-600"
                     : isParentDisabled
                     ? "text-amber-600"
                     : "text-slate-400"
+                )}
+              >
+                {effectiveEnabled ? "ON" : isParentDisabled ? "OFF (Hospital)" : "OFF"}
+              </span>
+            </div>
+          );
+        },
+      },
+      {
+        key: "isFormBookingEnabled",
+        header: "Form Book",
+        sortable: false,
+        cell: (doc) => {
+          const parentOrg = doc.organizationId?.id
+            ? organizations.find((o) => o.id === doc.organizationId?.id)
+            : undefined;
+          const isParentDisabled = Boolean(parentOrg && parentOrg.isFormBookingEnabled === false);
+          const pending = pendingDoctorEdits[doc.id]?.isFormBookingEnabled;
+          const isOwnEnabled = pending !== undefined ? pending : doc.isFormBookingEnabled !== false;
+          const effectiveEnabled = !isParentDisabled && isOwnEnabled;
+          const isModified = pending !== undefined;
+          return (
+            <div
+              className="flex items-center gap-1.5"
+              title={
+                isParentDisabled
+                  ? `Disabled by parent hospital (${parentOrg?.name || "Hospital"})`
+                  : `Click to ${isOwnEnabled ? "turn OFF" : "turn ON"} Website Booking Form (when OFF, Call & WhatsApp popup opens)`
+              }
+            >
+              <Switch
+                checked={effectiveEnabled}
+                disabled={isParentDisabled}
+                onCheckedChange={(checked) =>
+                  stageDoctorSettingChange(doc, "isFormBookingEnabled", checked)
+                }
+              />
+              <span
+                className={cn(
+                  "text-[10px] font-bold uppercase",
+                  isModified
+                    ? "text-amber-600"
+                    : effectiveEnabled
+                    ? "text-emerald-600"
+                    : isParentDisabled
+                    ? "text-amber-600"
+                    : "text-rose-500"
                 )}
               >
                 {effectiveEnabled ? "ON" : isParentDisabled ? "OFF (Hospital)" : "OFF"}
@@ -965,28 +1615,132 @@ export function SuperadminAdmin({
           const isParentDisabled = Boolean(
             parentOrg && parentOrg.isChatbotBookingEnabled === false
           );
-          const isOwnEnabled = doc.isChatbotBookingEnabled !== false;
+          const pending = pendingDoctorEdits[doc.id]?.isChatbotBookingEnabled;
+          const isOwnEnabled = pending !== undefined ? pending : doc.isChatbotBookingEnabled !== false;
           const effectiveEnabled = !isParentDisabled && isOwnEnabled;
+          const isModified = pending !== undefined;
           return (
             <div
               className="flex items-center gap-1.5"
               title={
                 isParentDisabled
                   ? `Disabled by parent hospital (${parentOrg?.name || "Hospital"})`
-                  : `Click to ${isOwnEnabled ? "turn OFF" : "turn ON"} Book Appointment on Chatbot`
+                  : `Click to ${isOwnEnabled ? "turn OFF" : "turn ON"} Book Appointment on Chatbot (click Save Changes to apply)`
               }
             >
               <Switch
                 checked={effectiveEnabled}
                 disabled={isParentDisabled}
-                onCheckedChange={() =>
-                  handleToggleDoctorChatbot(doc.id, "isChatbotBookingEnabled", isOwnEnabled)
+                onCheckedChange={(checked) =>
+                  stageDoctorSettingChange(doc, "isChatbotBookingEnabled", checked)
                 }
               />
               <span
                 className={cn(
                   "text-[10px] font-bold uppercase",
-                  effectiveEnabled
+                  isModified
+                    ? "text-amber-600"
+                    : effectiveEnabled
+                    ? "text-emerald-600"
+                    : isParentDisabled
+                    ? "text-amber-600"
+                    : "text-rose-500"
+                )}
+              >
+                {effectiveEnabled ? "ON" : isParentDisabled ? "OFF (Hospital)" : "OFF"}
+              </span>
+            </div>
+          );
+        },
+      },
+      {
+        key: "isAppointmentTrackingBoxEnabled",
+        header: "Track Box",
+        sortable: false,
+        cell: (doc) => {
+          const parentOrg = doc.organizationId?.id
+            ? organizations.find((o) => o.id === doc.organizationId?.id)
+            : undefined;
+          const isParentDisabled = Boolean(
+            parentOrg && parentOrg.isAppointmentTrackingBoxEnabled === false
+          );
+          const pending = pendingDoctorEdits[doc.id]?.isAppointmentTrackingBoxEnabled;
+          const isOwnEnabled =
+            pending !== undefined ? pending : doc.isAppointmentTrackingBoxEnabled !== false;
+          const effectiveEnabled = !isParentDisabled && isOwnEnabled;
+          const isModified = pending !== undefined;
+          return (
+            <div
+              className="flex items-center gap-1.5"
+              title={
+                isParentDisabled
+                  ? `Disabled by parent hospital (${parentOrg?.name || "Hospital"})`
+                  : `Click to ${isOwnEnabled ? "hide" : "show"} Appointment Status box on website`
+              }
+            >
+              <Switch
+                checked={effectiveEnabled}
+                disabled={isParentDisabled}
+                onCheckedChange={(checked) =>
+                  stageDoctorSettingChange(doc, "isAppointmentTrackingBoxEnabled", checked)
+                }
+              />
+              <span
+                className={cn(
+                  "text-[10px] font-bold uppercase",
+                  isModified
+                    ? "text-amber-600"
+                    : effectiveEnabled
+                    ? "text-emerald-600"
+                    : isParentDisabled
+                    ? "text-amber-600"
+                    : "text-rose-500"
+                )}
+              >
+                {effectiveEnabled ? "ON" : isParentDisabled ? "OFF (Hospital)" : "OFF"}
+              </span>
+            </div>
+          );
+        },
+      },
+      {
+        key: "isChatbotTrackingEnabled",
+        header: "Chat Track",
+        sortable: false,
+        cell: (doc) => {
+          const parentOrg = doc.organizationId?.id
+            ? organizations.find((o) => o.id === doc.organizationId?.id)
+            : undefined;
+          const isParentDisabled = Boolean(
+            parentOrg && parentOrg.isChatbotTrackingEnabled === false
+          );
+          const pending = pendingDoctorEdits[doc.id]?.isChatbotTrackingEnabled;
+          const isOwnEnabled =
+            pending !== undefined ? pending : doc.isChatbotTrackingEnabled !== false;
+          const effectiveEnabled = !isParentDisabled && isOwnEnabled;
+          const isModified = pending !== undefined;
+          return (
+            <div
+              className="flex items-center gap-1.5"
+              title={
+                isParentDisabled
+                  ? `Disabled by parent hospital (${parentOrg?.name || "Hospital"})`
+                  : `Click to ${isOwnEnabled ? "turn OFF" : "turn ON"} Appointment Tracking on Public Chatbot`
+              }
+            >
+              <Switch
+                checked={effectiveEnabled}
+                disabled={isParentDisabled}
+                onCheckedChange={(checked) =>
+                  stageDoctorSettingChange(doc, "isChatbotTrackingEnabled", checked)
+                }
+              />
+              <span
+                className={cn(
+                  "text-[10px] font-bold uppercase",
+                  isModified
+                    ? "text-amber-600"
+                    : effectiveEnabled
                     ? "text-emerald-600"
                     : isParentDisabled
                     ? "text-amber-600"
@@ -1008,28 +1762,32 @@ export function SuperadminAdmin({
             ? organizations.find((o) => o.id === doc.organizationId?.id)
             : undefined;
           const isParentDisabled = Boolean(parentOrg && parentOrg.isAdminChatbotEnabled === false);
-          const isOwnEnabled = doc.isAdminChatbotEnabled !== false;
+          const pending = pendingDoctorEdits[doc.id]?.isAdminChatbotEnabled;
+          const isOwnEnabled = pending !== undefined ? pending : doc.isAdminChatbotEnabled !== false;
           const effectiveEnabled = !isParentDisabled && isOwnEnabled;
+          const isModified = pending !== undefined;
           return (
             <div
               className="flex items-center gap-1.5"
               title={
                 isParentDisabled
                   ? `Disabled by parent hospital (${parentOrg?.name || "Hospital"})`
-                  : `Click to ${isOwnEnabled ? "turn OFF" : "turn ON"} Admin AI Copilot`
+                  : `Click to ${isOwnEnabled ? "turn OFF" : "turn ON"} Admin AI Copilot (click Save Changes to apply)`
               }
             >
               <Switch
                 checked={effectiveEnabled}
                 disabled={isParentDisabled}
-                onCheckedChange={() =>
-                  handleToggleDoctorChatbot(doc.id, "isAdminChatbotEnabled", isOwnEnabled)
+                onCheckedChange={(checked) =>
+                  stageDoctorSettingChange(doc, "isAdminChatbotEnabled", checked)
                 }
               />
               <span
                 className={cn(
                   "text-[10px] font-bold uppercase",
-                  effectiveEnabled
+                  isModified
+                    ? "text-amber-600"
+                    : effectiveEnabled
                     ? "text-emerald-600"
                     : isParentDisabled
                     ? "text-amber-600"
@@ -1051,28 +1809,33 @@ export function SuperadminAdmin({
             ? organizations.find((o) => o.id === doc.organizationId?.id)
             : undefined;
           const isParentDisabled = Boolean(parentOrg && parentOrg.isAiRegenerateEnabled !== true);
-          const isOwnEnabled = Boolean(doc.isAiRegenerateEnabled);
+          const pending = pendingDoctorEdits[doc.id]?.isAiRegenerateEnabled;
+          const isOwnEnabled =
+            pending !== undefined ? pending : Boolean(doc.isAiRegenerateEnabled);
           const effectiveEnabled = !isParentDisabled && isOwnEnabled;
+          const isModified = pending !== undefined;
           return (
             <div
               className="flex items-center gap-1.5"
               title={
                 isParentDisabled
                   ? `Disabled by parent hospital (${parentOrg?.name || "Hospital"})`
-                  : `Click to ${isOwnEnabled ? "turn OFF" : "turn ON"} AI Content Regeneration`
+                  : `Click to ${isOwnEnabled ? "turn OFF" : "turn ON"} AI Content Regeneration (click Save Changes to apply)`
               }
             >
               <Switch
                 checked={effectiveEnabled}
                 disabled={isParentDisabled}
-                onCheckedChange={() =>
-                  handleToggleDoctorAiRegenerate(doc.id, isOwnEnabled)
+                onCheckedChange={(checked) =>
+                  stageDoctorSettingChange(doc, "isAiRegenerateEnabled", checked)
                 }
               />
               <span
                 className={cn(
                   "text-[10px] font-bold uppercase",
-                  effectiveEnabled
+                  isModified
+                    ? "text-amber-600"
+                    : effectiveEnabled
                     ? "text-emerald-600"
                     : isParentDisabled
                     ? "text-amber-600"
@@ -1098,6 +1861,48 @@ export function SuperadminAdmin({
 
           return (
             <div className="flex items-center justify-end gap-1.5 whitespace-nowrap">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  openAdminAccessModal(
+                    {
+                      type: "doctor",
+                      id: doc.id,
+                      name: `Dr. ${doc.doctorName}`,
+                      slug: isHospitalDoc ? `${orgSlug}/${docSlug}` : docSlug,
+                      adminEmail: doc.adminEmail,
+                    },
+                    "email"
+                  )
+                }
+                className="text-[10px] h-7 px-2 font-medium rounded-lg text-slate-700 border-slate-200 hover:bg-slate-50 flex items-center gap-1 shadow-2xs"
+                title="Change Doctor Admin Login Email"
+              >
+                <Mail className="h-3 w-3 text-slate-600" />
+                <span>Email</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  openAdminAccessModal(
+                    {
+                      type: "doctor",
+                      id: doc.id,
+                      name: `Dr. ${doc.doctorName}`,
+                      slug: isHospitalDoc ? `${orgSlug}/${docSlug}` : docSlug,
+                      adminEmail: doc.adminEmail,
+                    },
+                    "password"
+                  )
+                }
+                className="text-[10px] h-7 px-2 font-medium rounded-lg text-slate-700 border-slate-200 hover:bg-slate-50 flex items-center gap-1 shadow-2xs"
+                title="Change Doctor Admin Password"
+              >
+                <KeyRound className="h-3 w-3 text-slate-600" />
+                <span>Password</span>
+              </Button>
               <Button
                 size="sm"
                 variant="outline"
@@ -1165,7 +1970,7 @@ export function SuperadminAdmin({
         },
       },
     ],
-    [formatUrl, handleToggleDoctorChatbot, handleToggleDoctorAiRegenerate, downloadingTarget, organizations]
+    [formatUrl, pendingDoctorEdits, stageDoctorSettingChange, downloadingTarget, organizations, openAdminAccessModal]
   );
 
   // Filtered datasets for Data Tables
@@ -1335,19 +2140,50 @@ export function SuperadminAdmin({
       {/* TAB 2: HOSPITALS & CLINICS (DATA TABLE) */}
       {activeTab === "organizations" && (
         <Card className="bg-white border-slate-200">
-          <CardHeader className="border-b border-slate-100 pb-4">
+          <CardHeader className="border-b border-slate-100 pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <CardTitle className="text-lg font-bold text-slate-900">Hospitals & Clinics Directory</CardTitle>
               <CardDescription className="text-xs text-slate-500 mt-1">
                 Manage all hospital and clinic facilities on Doczeno
               </CardDescription>
             </div>
+            {Object.keys(pendingOrgEdits).length > 0 && (
+              <div className="flex items-center gap-2 flex-wrap">
+                <Badge variant="outline" className="text-xs bg-amber-50 text-amber-700 border-amber-300">
+                  {Object.keys(pendingOrgEdits).length} Unsaved Hospital(s)
+                </Badge>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={isSavingOrgEdits}
+                  onClick={() => setPendingOrgEdits({})}
+                  className="h-8 text-xs gap-1"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" /> Discard
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={isSavingOrgEdits}
+                  onClick={handleSavePendingOrgEdits}
+                  className="h-8 text-xs bg-[#1a76d1] hover:bg-[#1560aa] text-white font-semibold gap-1.5"
+                >
+                  {isSavingOrgEdits ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Save className="h-3.5 w-3.5" />
+                  )}
+                  Save Changes ({Object.keys(pendingOrgEdits).length})
+                </Button>
+              </div>
+            )}
           </CardHeader>
           <CardContent className="p-6">
             <DataTable
               columns={organizationColumns}
               data={filteredOrgsData}
-              searchPlaceholder="Search name, slug, city..."
+              searchPlaceholder="Search name, slug, city, email..."
               pageSize={10}
               exportFileName="superadmin_hospitals"
               toolbarExtra={
@@ -1355,7 +2191,7 @@ export function SuperadminAdmin({
                   aria-label="Filter by type"
                   value={orgTypeFilter}
                   onChange={(e) => setOrgTypeFilter(e.target.value)}
-                  className="text-xs h-9 border border-slate-200 rounded-lg px-2.5 bg-white text-slate-700 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                  className="text-xs h-9 border border-slate-200 rounded-lg px-2.5 bg-white text-slate-700 focus:outline-none focus:ring-2 focus:ring-[#1a76d1]/25 focus:border-[#1a76d1]"
                 >
                   <option value="ALL">All Types</option>
                   <option value="HOSPITAL">Hospitals</option>
@@ -1370,19 +2206,50 @@ export function SuperadminAdmin({
       {/* TAB 3: ALL DOCTORS (DATA TABLE) */}
       {activeTab === "doctors" && (
         <Card className="bg-white border-slate-200">
-          <CardHeader className="border-b border-slate-100 pb-4">
+          <CardHeader className="border-b border-slate-100 pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <CardTitle className="text-lg font-bold text-slate-900">All Doctors Directory</CardTitle>
               <CardDescription className="text-xs text-slate-500 mt-1">
                 Verified physicians across Only Doctor and Hospital practices
               </CardDescription>
             </div>
+            {Object.keys(pendingDoctorEdits).length > 0 && (
+              <div className="flex items-center gap-2 flex-wrap">
+                <Badge variant="outline" className="text-xs bg-amber-50 text-amber-700 border-amber-300">
+                  {Object.keys(pendingDoctorEdits).length} Unsaved Doctor(s)
+                </Badge>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={isSavingDoctorEdits}
+                  onClick={() => setPendingDoctorEdits({})}
+                  className="h-8 text-xs gap-1"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" /> Discard
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={isSavingDoctorEdits}
+                  onClick={handleSavePendingDoctorEdits}
+                  className="h-8 text-xs bg-[#1a76d1] hover:bg-[#1560aa] text-white font-semibold gap-1.5"
+                >
+                  {isSavingDoctorEdits ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Save className="h-3.5 w-3.5" />
+                  )}
+                  Save Changes ({Object.keys(pendingDoctorEdits).length})
+                </Button>
+              </div>
+            )}
           </CardHeader>
           <CardContent className="p-6">
             <DataTable
               columns={doctorColumns}
               data={filteredDoctorsData}
-              searchPlaceholder="Search doctor, specialization, slug..."
+              searchPlaceholder="Search doctor, specialization, slug, email..."
               pageSize={10}
               exportFileName="superadmin_doctors"
               toolbarExtra={
@@ -1390,7 +2257,7 @@ export function SuperadminAdmin({
                   aria-label="Filter by affiliation"
                   value={doctorAffiliationFilter}
                   onChange={(e) => setDoctorAffiliationFilter(e.target.value)}
-                  className="text-xs h-9 border border-slate-200 rounded-lg px-2.5 bg-white text-slate-700 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                  className="text-xs h-9 border border-slate-200 rounded-lg px-2.5 bg-white text-slate-700 focus:outline-none focus:ring-2 focus:ring-[#1a76d1]/25 focus:border-[#1a76d1]"
                 >
                   <option value="ALL">All Affiliations</option>
                   <option value="ONLY_DOCTOR">Only Doctor</option>
@@ -1411,6 +2278,219 @@ export function SuperadminAdmin({
           externalTarget={customDomainTarget}
           onClearExternalTarget={() => setCustomDomainTarget(null)}
         />
+      )}
+
+      {/* TAB: GLOBAL FEATURE CONTROLS (SEPARATE FROM INDIVIDUAL ENTITY TABLES) */}
+      {activeTab === "website-controls" && (
+        <div className="space-y-6">
+          <Card className="bg-white border-slate-200 shadow-xs">
+            <CardHeader className="border-b bg-slate-50/60 pb-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <CardTitle className="text-lg font-bold text-slate-900 flex items-center gap-2">
+                    <Power className="h-5 w-5 text-[#1a76d1]" />
+                    Global Website &amp; AI Feature Controls
+                  </CardTitle>
+                  <CardDescription className="text-xs text-slate-600 mt-1">
+                    Set platform-wide defaults for all newly created Hospitals, Clinics, Only Doctors &amp; Hospital Doctors — and optionally apply them to every existing website at once.
+                  </CardDescription>
+                </div>
+                {loadingGlobalControls && (
+                  <Badge variant="outline" className="text-[11px] gap-1.5">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    Syncing...
+                  </Badge>
+                )}
+              </div>
+            </CardHeader>
+
+            <CardContent className="p-6 space-y-6">
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3">
+                  Public Website Booking &amp; Tracking Controls
+                </h4>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {[
+                    {
+                      key: "isFormBookingEnabled" as const,
+                      title: "Website Booking Form (Book Appointment Button)",
+                      desc: "When ON, clicking Book Appointment opens the slot booking form. When OFF, it opens a Call & WhatsApp contact popup.",
+                    },
+                    {
+                      key: "isChatbotBookingEnabled" as const,
+                      title: "Chatbot Appointment Booking",
+                      desc: "Allow patients to book appointments directly inside the public website AI chatbot.",
+                    },
+                    {
+                      key: "isAppointmentTrackingBoxEnabled" as const,
+                      title: "Website Appointment Status Box",
+                      desc: "Show or hide the Track Appointment status lookup card on public websites.",
+                    },
+                    {
+                      key: "isChatbotTrackingEnabled" as const,
+                      title: "Chatbot Appointment Status Tracking",
+                      desc: "Allow patients to check appointment status by ID inside the public website AI chatbot (Admin AI Copilot stays unaffected).",
+                    },
+                  ].map((item) => {
+                    const enabled = globalControls[item.key];
+                    return (
+                      <div
+                        key={item.key}
+                        className={cn(
+                          "p-4 rounded-xl border transition-all flex items-start justify-between gap-4",
+                          enabled
+                            ? "border-emerald-200/90 bg-emerald-50/30"
+                            : "border-rose-200/90 bg-rose-50/30"
+                        )}
+                      >
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-sm font-bold text-slate-900">{item.title}</span>
+                            <Badge
+                              variant={enabled ? "success" : "secondary"}
+                              className={cn(
+                                "text-[10px]",
+                                !enabled && "bg-rose-100 text-rose-700 border border-rose-200"
+                              )}
+                            >
+                              {enabled ? "ON" : "OFF"}
+                            </Badge>
+                          </div>
+                          <p className="text-xs text-slate-600 leading-relaxed">{item.desc}</p>
+                        </div>
+                        <Switch
+                          checked={enabled}
+                          disabled={loadingGlobalControls || isSavingGlobalControls}
+                          onCheckedChange={(checked) =>
+                            setGlobalControls((prev) => ({ ...prev, [item.key]: checked }))
+                          }
+                          aria-label={item.title}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-slate-100">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3">
+                  AI Assistant &amp; Content Regeneration Defaults
+                </h4>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  {[
+                    {
+                      key: "isWebsiteChatbotEnabled" as const,
+                      title: "Website AI Chatbot",
+                      desc: "Show the floating AI chat assistant on newly created public websites.",
+                    },
+                    {
+                      key: "isAdminChatbotEnabled" as const,
+                      title: "Admin AI Copilot",
+                      desc: "Enable the read-only AI assistant inside Hospital & Doctor admin panels.",
+                    },
+                    {
+                      key: "isAiRegenerateEnabled" as const,
+                      title: "AI Content Regeneration",
+                      desc: "Allow Regenerate with AI buttons inside Website Content Studio.",
+                    },
+                  ].map((item) => {
+                    const enabled = globalControls[item.key];
+                    return (
+                      <div
+                        key={item.key}
+                        className={cn(
+                          "p-4 rounded-xl border transition-all flex items-start justify-between gap-3",
+                          enabled
+                            ? "border-emerald-200/90 bg-emerald-50/30"
+                            : "border-slate-200 bg-slate-50/50"
+                        )}
+                      >
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-sm font-bold text-slate-900">{item.title}</span>
+                            <Badge
+                              variant={enabled ? "success" : "secondary"}
+                              className={cn(
+                                "text-[10px]",
+                                !enabled && "bg-slate-200 text-slate-700"
+                              )}
+                            >
+                              {enabled ? "ON" : "OFF"}
+                            </Badge>
+                          </div>
+                          <p className="text-xs text-slate-600 leading-relaxed">{item.desc}</p>
+                        </div>
+                        <Switch
+                          checked={enabled}
+                          disabled={loadingGlobalControls || isSavingGlobalControls}
+                          onCheckedChange={(checked) =>
+                            setGlobalControls((prev) => ({ ...prev, [item.key]: checked }))
+                          }
+                          aria-label={item.title}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </CardContent>
+
+            <CardFooter className="border-t bg-slate-50/50 px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-xs text-slate-500">
+                {isGlobalControlsDirty ? (
+                  <span className="text-amber-600 font-medium">
+                    Unsaved global control changes. Save defaults for new sites or apply to all existing sites.
+                  </span>
+                ) : (
+                  <span>
+                    New Hospitals, Only Doctors &amp; Hospital Doctors automatically inherit these saved defaults upon creation.
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap">
+                {isGlobalControlsDirty && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={isSavingGlobalControls}
+                    onClick={() => setGlobalControls(savedGlobalControls)}
+                    className="h-8 text-xs gap-1"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Discard
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={loadingGlobalControls || isSavingGlobalControls || !isGlobalControlsDirty}
+                  onClick={() => handleSaveGlobalControls(false)}
+                  className="h-8 text-xs font-semibold border-[#1a76d1]/40 text-[#1560aa] hover:bg-blue-50 gap-1.5"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  Save Defaults for New Websites
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={loadingGlobalControls || isSavingGlobalControls}
+                  onClick={() => handleSaveGlobalControls(true)}
+                  className="h-8 text-xs bg-[#1a76d1] hover:bg-[#1560aa] text-white font-semibold gap-1.5"
+                >
+                  {isSavingGlobalControls ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Power className="h-3.5 w-3.5" />
+                  )}
+                  Apply to All Existing Websites &amp; Doctors
+                </Button>
+              </div>
+            </CardFooter>
+          </Card>
+        </div>
       )}
 
       {/* TAB 4: PLATFORM INFORMATION (FORMERLY PLATFORM SETTINGS) */}
@@ -1475,13 +2555,9 @@ export function SuperadminAdmin({
                 </div>
                 <Switch
                   checked={onboardingCategories.portalEnabled}
-                  disabled={loadingCategories || savingCategoryKey === "portalEnabled"}
+                  disabled={loadingCategories || isSavingCategories}
                   onCheckedChange={(checked) =>
-                    handleToggleOnboardingCategory(
-                      "portalEnabled",
-                      "Starting Page & All Onboarding Forms",
-                      checked
-                    )
+                    handleStageOnboardingCategory("portalEnabled", checked)
                   }
                   aria-label="Toggle Starting Main Page and All Onboarding Forms"
                 />
@@ -1542,9 +2618,9 @@ export function SuperadminAdmin({
                       </div>
                       <Switch
                         checked={cat.enabled}
-                        disabled={loadingCategories || savingCategoryKey === cat.key}
+                        disabled={loadingCategories || isSavingCategories}
                         onCheckedChange={(checked) =>
-                          handleToggleOnboardingCategory(cat.key, cat.title, checked)
+                          handleStageOnboardingCategory(cat.key, checked)
                         }
                         aria-label={`Toggle ${cat.title}`}
                       />
@@ -1553,6 +2629,45 @@ export function SuperadminAdmin({
                 })}
               </div>
             </CardContent>
+            <CardFooter className="border-t bg-slate-50/40 px-6 py-3.5 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-slate-500">
+                {isCategoriesDirty ? (
+                  <span className="text-amber-600 font-medium">
+                    You have unsaved onboarding category changes. Click Save to publish.
+                  </span>
+                ) : (
+                  "Onboarding visibility settings are synced with the live starting page."
+                )}
+              </span>
+              <div className="flex items-center gap-2">
+                {isCategoriesDirty && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={isSavingCategories}
+                    onClick={() => setOnboardingCategories(savedOnboardingCategories)}
+                    className="h-8 text-xs gap-1"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" /> Discard
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={loadingCategories || isSavingCategories || !isCategoriesDirty}
+                  onClick={handleSaveOnboardingCategories}
+                  className="h-8 text-xs bg-[#1a76d1] hover:bg-[#1560aa] text-white font-semibold gap-1.5"
+                >
+                  {isSavingCategories ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Save className="h-3.5 w-3.5" />
+                  )}
+                  Save Onboarding Settings
+                </Button>
+              </div>
+            </CardFooter>
           </Card>
 
           <Card className="bg-white border-slate-200 shadow-xs">
@@ -1651,14 +2766,276 @@ export function SuperadminAdmin({
       {/* TAB 5: ADMIN LOGS */}
       {activeTab === "admin-logs" && (
         <AdminLogView
-          isSuperadmin={true}
-          title="Platform-Wide Admin Login & Session Logs"
-          description="Track all Superadmin, Hospital Admin, and Doctor Admin logins in IST, device, browser, IP address, and logout reason."
+          title="Superadmin Login & Session Logs"
+          description="Monitor your Superadmin login history in IST, device, browser, IP address, active sessions, and logout reason."
         />
       )}
 
       {/* TAB 6: GEMINI AI OBSERVABILITY & USAGE (LAST TAB) */}
       {activeTab === "gemini-api" && <GeminiAnalyticsView />}
+
+      {/* Website Modal Popup for Changing Hospital / Doctor Admin Email or Password */}
+      <Dialog
+        open={!!adminAccessTarget}
+        onOpenChange={(open) => {
+          if (!open && !isSavingAdminAccess) {
+            setAdminAccessTarget(null);
+            setAdminAccessError(null);
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-md bg-white border border-slate-200 shadow-2xl rounded-2xl p-6">
+          <DialogHeader className="space-y-2">
+            <div className="mx-auto sm:mx-0 flex h-11 w-11 items-center justify-center rounded-full bg-blue-50 text-[#1a76d1] ring-4 ring-blue-50/70">
+              {adminAccessTarget?.mode === "password" ? (
+                <KeyRound className="h-5 w-5" />
+              ) : (
+                <Mail className="h-5 w-5" />
+              )}
+            </div>
+            <div>
+              <DialogTitle className="text-lg font-bold text-slate-900 tracking-tight">
+                {adminAccessTarget?.mode === "password" ? "Change Admin Password" : "Change Admin Email"}:{" "}
+                {adminAccessTarget?.name}
+              </DialogTitle>
+              <DialogDescription className="text-xs text-slate-500 mt-1">
+                Manage admin portal login credentials for{" "}
+                <span className="font-mono text-slate-700">/{adminAccessTarget?.slug}</span>.
+              </DialogDescription>
+            </div>
+          </DialogHeader>
+
+          <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1 mt-1">
+            <button
+              type="button"
+              disabled={isSavingAdminAccess}
+              onClick={() => {
+                setAdminAccessError(null);
+                setAdminAccessTarget((prev) => (prev ? { ...prev, mode: "email" } : prev));
+              }}
+              className={cn(
+                "flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition-all",
+                adminAccessTarget?.mode === "email"
+                  ? "bg-white text-[#1560aa] shadow-2xs"
+                  : "text-slate-600 hover:text-slate-900"
+              )}
+            >
+              <Mail className="h-3.5 w-3.5" />
+              Admin Email
+            </button>
+            <button
+              type="button"
+              disabled={isSavingAdminAccess}
+              onClick={() => {
+                setAdminAccessError(null);
+                setAdminAccessTarget((prev) => (prev ? { ...prev, mode: "password" } : prev));
+              }}
+              className={cn(
+                "flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition-all",
+                adminAccessTarget?.mode === "password"
+                  ? "bg-white text-[#1560aa] shadow-2xs"
+                  : "text-slate-600 hover:text-slate-900"
+              )}
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              Admin Password
+            </button>
+          </div>
+
+          <form onSubmit={handleSaveAdminAccess} className="space-y-4 mt-2">
+            {adminAccessError && (
+              <div className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-700 font-medium">
+                {adminAccessError}
+              </div>
+            )}
+
+            {!adminAccessTarget?.currentAdminEmail ? (
+              <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2.5 text-xs text-amber-800">
+                No administrator login account is linked to this draft/profile yet. Publish onboarding first to create an admin login account.
+              </div>
+            ) : adminAccessTarget.mode === "email" ? (
+              <div className="space-y-3">
+                <div className="text-[11px] text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+                  Current Admin Login Email:{" "}
+                  <span className="font-semibold text-slate-800">{adminAccessTarget.currentAdminEmail}</span>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="superadmin-edit-login-email" className="text-xs font-semibold text-slate-700">
+                    New Admin Login Email
+                  </Label>
+                  <div className="flex gap-2">
+                    <Input
+                      id="superadmin-edit-login-email"
+                      type="email"
+                      value={editAdminEmail}
+                      onChange={(e) => {
+                        setEditAdminEmail(e.target.value);
+                        if (emailOtpSentTo && e.target.value.trim().toLowerCase() !== emailOtpSentTo) {
+                          setEmailOtpSentTo(null);
+                          setEmailOtpCode("");
+                        }
+                      }}
+                      placeholder="newadmin@clinic.com"
+                      required
+                      disabled={isSavingAdminAccess || isSendingEmailOtp}
+                      className="h-9 text-sm flex-1"
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={isSavingAdminAccess || isSendingEmailOtp}
+                      onClick={handleSendAdminEmailOtp}
+                      className="h-9 px-3 text-xs font-semibold border-[#1a76d1]/40 text-[#1560aa] hover:bg-blue-50 shrink-0"
+                    >
+                      {isSendingEmailOtp ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : emailOtpSentTo === editAdminEmail.trim().toLowerCase() ? (
+                        "Resend OTP"
+                      ) : (
+                        "Send OTP"
+                      )}
+                    </Button>
+                  </div>
+                </div>
+
+                {emailOtpSentTo === editAdminEmail.trim().toLowerCase() && (
+                  <div className="space-y-1.5 p-3 rounded-xl bg-blue-50/70 border border-blue-200">
+                    <Label htmlFor="superadmin-email-otp" className="text-xs font-semibold text-[#1560aa]">
+                      Enter 6-Digit Verification OTP (sent to {emailOtpSentTo})
+                    </Label>
+                    <Input
+                      id="superadmin-email-otp"
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={emailOtpCode}
+                      onChange={(e) => setEmailOtpCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                      placeholder="123456"
+                      disabled={isSavingAdminAccess}
+                      className="h-9 text-sm font-mono tracking-widest bg-white"
+                      required
+                    />
+                  </div>
+                )}
+
+                <p className="text-[11px] text-slate-500">
+                  Only changes the Admin Portal login &amp; forgot-password OTP email after verifying the OTP sent to the new email. Public website contact/inquiry email stays unchanged.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="text-[11px] text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+                  Target Admin Account:{" "}
+                  <span className="font-semibold text-slate-800">{adminAccessTarget.currentAdminEmail}</span>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="superadmin-new-admin-password" className="text-xs font-semibold text-slate-700">
+                    New Admin Password
+                  </Label>
+                  <div className="relative">
+                    <Input
+                      id="superadmin-new-admin-password"
+                      type={showNewPassword ? "text" : "password"}
+                      value={newAdminPassword}
+                      onChange={(e) => setNewAdminPassword(e.target.value)}
+                      placeholder="Enter new strong password"
+                      required
+                      disabled={isSavingAdminAccess}
+                      className="h-9 text-sm pr-9"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNewPassword((v) => !v)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                      tabIndex={-1}
+                    >
+                      {showNewPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="superadmin-confirm-admin-password" className="text-xs font-semibold text-slate-700">
+                    Confirm New Password
+                  </Label>
+                  <div className="relative">
+                    <Input
+                      id="superadmin-confirm-admin-password"
+                      type={showConfirmPassword ? "text" : "password"}
+                      value={confirmAdminPassword}
+                      onChange={(e) => setConfirmAdminPassword(e.target.value)}
+                      placeholder="Re-enter new password"
+                      required
+                      disabled={isSavingAdminAccess}
+                      className="h-9 text-sm pr-9"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowConfirmPassword((v) => !v)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                      tabIndex={-1}
+                    >
+                      {showConfirmPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5 text-[11px] space-y-1 text-slate-600">
+                  <p className={newAdminPassword.length >= 6 ? "text-emerald-600 font-medium" : ""}>
+                    • At least 6 characters
+                  </p>
+                  <p className={/[A-Z]/.test(newAdminPassword) ? "text-emerald-600 font-medium" : ""}>
+                    • At least 1 uppercase letter (A-Z)
+                  </p>
+                  <p className={/[0-9]/.test(newAdminPassword) ? "text-emerald-600 font-medium" : ""}>
+                    • At least 1 number (0-9)
+                  </p>
+                  <p className={/[^A-Za-z0-9]/.test(newAdminPassword) ? "text-emerald-600 font-medium" : ""}>
+                    • At least 1 special symbol (e.g. @, #, !)
+                  </p>
+                </div>
+              </div>
+            )}
+
+            <DialogFooter className="flex flex-row justify-end gap-2.5 pt-2">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={isSavingAdminAccess}
+                onClick={() => {
+                  setAdminAccessTarget(null);
+                  setAdminAccessError(null);
+                }}
+                className="text-slate-700 hover:bg-slate-100 text-xs h-9 px-4 rounded-lg font-medium"
+              >
+                Cancel
+              </Button>
+              {adminAccessTarget?.currentAdminEmail && (
+                <Button
+                  type="submit"
+                  disabled={isSavingAdminAccess || isSendingEmailOtp}
+                  className="bg-[#1a76d1] hover:bg-[#1560aa] text-white font-semibold text-xs h-9 px-4 rounded-lg shadow-sm transition-all"
+                >
+                  {isSavingAdminAccess || isSendingEmailOtp ? (
+                    <span className="flex items-center gap-1.5">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      {isSendingEmailOtp ? "Sending OTP..." : "Verifying..."}
+                    </span>
+                  ) : adminAccessTarget.mode === "password" ? (
+                    "Update Password"
+                  ) : emailOtpSentTo === editAdminEmail.trim().toLowerCase() ? (
+                    "Verify OTP & Update Email"
+                  ) : (
+                    "Send Verification OTP"
+                  )}
+                </Button>
+              )}
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
 
       {/* Website Modal Popup for Permanent Delete */}
       <Dialog

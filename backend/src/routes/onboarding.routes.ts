@@ -15,6 +15,10 @@ import { geminiService } from "@/services/gemini.service";
 import { UserRole, WebsiteType } from "@/types";
 import { RESERVED_SLUGS } from "@/constants/healthcare";
 import { authRateLimiter } from "@/middleware/rate-limiter";
+import {
+  resolveDoctorByIdOrSlug,
+  resolveOrganizationByIdOrSlug,
+} from "@/utils/entity-resolver";
 
 const TEMP_SLUG_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
 
@@ -203,8 +207,40 @@ onboardingRouter.get(
     try {
       const slug = typeof req.query.slug === "string" ? req.query.slug.trim().toLowerCase() : "";
       const type = typeof req.query.type === "string" ? req.query.type : "ONLY_DOCTOR";
-      const orgId = typeof req.query.orgId === "string" && mongoose.isValidObjectId(req.query.orgId) ? req.query.orgId : undefined;
-      const excludeId = typeof req.query.excludeId === "string" && mongoose.isValidObjectId(req.query.excludeId) ? req.query.excludeId : undefined;
+      const rawOrgId = typeof req.query.orgId === "string" ? req.query.orgId.trim() : "";
+      const rawExcludeId = typeof req.query.excludeId === "string" ? req.query.excludeId.trim() : "";
+
+      let orgId: string | undefined;
+      if (rawOrgId) {
+        if (mongoose.isValidObjectId(rawOrgId)) {
+          orgId = rawOrgId;
+        } else {
+          const resolvedOrg = await resolveOrganizationByIdOrSlug(rawOrgId, {
+            lean: true,
+            select: "_id",
+          });
+          orgId = resolvedOrg?._id?.toString();
+        }
+      }
+
+      let excludeId: string | undefined;
+      if (rawExcludeId) {
+        if (mongoose.isValidObjectId(rawExcludeId)) {
+          excludeId = rawExcludeId;
+        } else if (type === "HOSPITAL") {
+          const resolvedOrg = await resolveOrganizationByIdOrSlug(rawExcludeId, {
+            lean: true,
+            select: "_id",
+          });
+          excludeId = resolvedOrg?._id?.toString();
+        } else {
+          const resolvedDoc = await resolveDoctorByIdOrSlug(rawExcludeId, orgId, {
+            lean: true,
+            select: "_id",
+          });
+          excludeId = resolvedDoc?._id?.toString();
+        }
+      }
 
       if (!slug || slug.length < 2) {
         res.status(200).json({
@@ -554,6 +590,9 @@ onboardingRouter.post(
         finalSlug = `${slugBase}-${Math.floor(1000 + Math.random() * 9000)}`;
       }
 
+      const platformCfg = await PlatformConfigService.getConfig();
+      const defControls = platformCfg.defaultWebsiteControls;
+
       // Create Doctor Record (autonomous clinician)
       const doctor = await Doctor.create({
         doctorName: validated.doctorName,
@@ -576,6 +615,13 @@ onboardingRouter.post(
         slug: finalSlug,
         status: validated.isDraft ? "INACTIVE" : "ACTIVE",
         organizationId: null, // Autonomous
+        isWebsiteChatbotEnabled: defControls.isWebsiteChatbotEnabled,
+        isAdminChatbotEnabled: defControls.isAdminChatbotEnabled,
+        isFormBookingEnabled: defControls.isFormBookingEnabled,
+        isChatbotBookingEnabled: defControls.isChatbotBookingEnabled,
+        isAppointmentTrackingBoxEnabled: defControls.isAppointmentTrackingBoxEnabled,
+        isChatbotTrackingEnabled: defControls.isChatbotTrackingEnabled,
+        isAiRegenerateEnabled: defControls.isAiRegenerateEnabled,
       });
 
       // Create Associated Website Record
@@ -777,6 +823,9 @@ onboardingRouter.post(
         }
       }
 
+      const platformCfg = await PlatformConfigService.getConfig();
+      const defControls = platformCfg.defaultWebsiteControls;
+
       // Create Hospital Organization
       const organization = await Organization.create({
         name: validated.hospitalName,
@@ -797,6 +846,13 @@ onboardingRouter.post(
         selectedTheme: validated.selectedTheme,
         browserTabTitle: `${validated.hospitalName} — Healthcare & Clinics`,
         status: validated.isDraft ? "INACTIVE" : "ACTIVE",
+        isWebsiteChatbotEnabled: defControls.isWebsiteChatbotEnabled,
+        isAdminChatbotEnabled: defControls.isAdminChatbotEnabled,
+        isFormBookingEnabled: defControls.isFormBookingEnabled,
+        isChatbotBookingEnabled: defControls.isChatbotBookingEnabled,
+        isAppointmentTrackingBoxEnabled: defControls.isAppointmentTrackingBoxEnabled,
+        isChatbotTrackingEnabled: defControls.isChatbotTrackingEnabled,
+        isAiRegenerateEnabled: defControls.isAiRegenerateEnabled,
       });
 
       // Create Hospital Admin User
@@ -1061,6 +1117,9 @@ onboardingRouter.post(
       const requiresApproval = !validated.isDraft && !isCreatedByHospitalAdmin;
       const tempSlug = requiresApproval ? await generateUniqueTempSlug() : undefined;
 
+      const platformCfg = await PlatformConfigService.getConfig();
+      const defControls = platformCfg.defaultWebsiteControls;
+
       // 4. Create child Doctor record WITHOUT duplicating hospital address, logo, gallery, or theme
       const doctor = await Doctor.create({
         doctorName: validated.doctorName,
@@ -1082,6 +1141,22 @@ onboardingRouter.post(
         approvalStatus: requiresApproval ? "PENDING" : "APPROVED",
         approvedAt: requiresApproval ? undefined : new Date(),
         status: validated.isDraft || requiresApproval ? "INACTIVE" : "ACTIVE",
+        isWebsiteChatbotEnabled:
+          parentHospital.isWebsiteChatbotEnabled === false ? false : defControls.isWebsiteChatbotEnabled,
+        isAdminChatbotEnabled:
+          parentHospital.isAdminChatbotEnabled === false ? false : defControls.isAdminChatbotEnabled,
+        isFormBookingEnabled:
+          parentHospital.isFormBookingEnabled === false ? false : defControls.isFormBookingEnabled,
+        isChatbotBookingEnabled:
+          parentHospital.isChatbotBookingEnabled === false ? false : defControls.isChatbotBookingEnabled,
+        isAppointmentTrackingBoxEnabled:
+          parentHospital.isAppointmentTrackingBoxEnabled === false
+            ? false
+            : defControls.isAppointmentTrackingBoxEnabled,
+        isChatbotTrackingEnabled:
+          parentHospital.isChatbotTrackingEnabled === false ? false : defControls.isChatbotTrackingEnabled,
+        isAiRegenerateEnabled:
+          parentHospital.isAiRegenerateEnabled === true ? true : defControls.isAiRegenerateEnabled,
       });
 
       // 5. Create Child Website Entity

@@ -702,8 +702,10 @@ export class GeminiService {
     clinicName?: string;
     hospitalName?: string;
     city?: string;
+    maxCount?: number;
     options?: GeminiCallOptions;
   }): Promise<Array<{ patientName: string; rating: number; comment: string; tag: string }>> {
+    const targetCount = Math.min(9, Math.max(1, Math.floor(params.maxCount ?? 4)));
     const isDoctor = params.type === "DOCTOR";
     const docName = params.doctorName || "Doctor";
     const spec = params.specialization || "Healthcare Specialist";
@@ -806,24 +808,24 @@ Each review should highlight the hospital's prompt emergency response, compassio
             tag: String(t.tag || (isDoctor ? `${spec} Care` : "Hospital Care")).trim(),
           }))
           .filter((t: any) => t.comment.length > 0)
-          .slice(0, 4);
+          .slice(0, targetCount);
 
-        // Always guarantee exact 4 reviews
+        // Guarantee strictly at most targetCount reviews (never exceeding max criteria)
         const seenNames = new Set(normalized.map((item: any) => item.patientName.toLowerCase()));
         for (const fb of fallbackList) {
-          if (normalized.length >= 4) break;
+          if (normalized.length >= targetCount) break;
           if (!seenNames.has(fb.patientName.toLowerCase())) {
             seenNames.add(fb.patientName.toLowerCase());
             normalized.push(fb);
           }
         }
-        return normalized.slice(0, 4);
+        return normalized.slice(0, targetCount);
       }
     } catch {
       // Graceful fallback if Gemini quota is exceeded or offline
     }
 
-    return fallbackList;
+    return fallbackList.slice(0, targetCount);
   }
 }
 

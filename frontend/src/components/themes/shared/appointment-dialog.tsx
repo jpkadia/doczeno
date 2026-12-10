@@ -48,6 +48,7 @@ interface AppointmentDialogProps {
     weeklyOff?: string;
   }>;
   websiteType?: string;
+  isFormBookingEnabled?: boolean;
 }
 
 export function AppointmentDialog({
@@ -63,6 +64,7 @@ export function AppointmentDialog({
   selectedTheme,
   doctorDirectory,
   websiteType: _websiteType,
+  isFormBookingEnabled = true,
 }: AppointmentDialogProps) {
   const { isDark } = useWebsiteThemeMode();
   const theme = resolveThemePalette(selectedTheme);
@@ -345,7 +347,7 @@ export function AppointmentDialog({
       >
         <DialogHeader className="space-y-0.5 pb-0.5 text-left">
           <DialogTitle className={cn("text-xl sm:text-2xl font-bold tracking-tight", isDark ? "text-white" : "text-slate-900")}>
-            Schedule Consultation
+            {isFormBookingEnabled ? "Schedule Consultation" : "Book via Call or WhatsApp"}
           </DialogTitle>
           <DialogDescription
             className="text-xs font-semibold"
@@ -355,7 +357,69 @@ export function AppointmentDialog({
           </DialogDescription>
         </DialogHeader>
 
-        {submitted ? (
+        {!isFormBookingEnabled ? (
+          <div className="py-4 space-y-5">
+            <div
+              className="p-4 sm:p-5 rounded-2xl border space-y-2"
+              style={{
+                backgroundColor: isDark ? theme.innerCardBgDark : theme.softBgLight,
+                borderColor: isDark ? theme.cardBorderDark : theme.softBorderLight,
+              }}
+            >
+              <p className={cn("text-sm font-semibold", isDark ? "text-white" : "text-slate-900")}>
+                Direct Appointment Desk
+              </p>
+              <p className={cn("text-xs leading-relaxed", isDark ? "text-slate-300" : "text-slate-600")}>
+                Online form booking is currently turned off. Please call or send a WhatsApp message directly to schedule your visit with {targetEntityName}.
+              </p>
+            </div>
+
+            {phone || whatsApp ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {phone && (
+                  <a
+                    href={`tel:${phone.replace(/[^0-9+]/g, "")}`}
+                    className="flex items-center justify-center gap-2.5 h-12 px-4 rounded-xl font-bold text-sm text-white shadow-sm transition-all hover:opacity-95"
+                    style={{ backgroundColor: theme.primary }}
+                  >
+                    <Phone className="h-4 w-4 shrink-0" />
+                    <span>Call {phone}</span>
+                  </a>
+                )}
+                {(whatsApp || phone) && (
+                  <a
+                    href={`https://wa.me/${(whatsApp || phone || "").replace(/[^0-9]/g, "")}?text=${encodeURIComponent(`Hello, I would like to book an appointment with ${targetEntityName}.`)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex items-center justify-center gap-2.5 h-12 px-4 rounded-xl font-bold text-sm text-white bg-emerald-600 hover:bg-emerald-700 shadow-sm transition-all"
+                  >
+                    <MessageSquare className="h-4 w-4 shrink-0" />
+                    <span>WhatsApp Now</span>
+                  </a>
+                )}
+              </div>
+            ) : (
+              <div
+                className="p-4 rounded-xl border text-center text-xs"
+                style={{
+                  backgroundColor: isDark ? theme.innerCardBgDark : "#f8fafc",
+                  borderColor: isDark ? theme.cardBorderDark : "#e2e8f0",
+                }}
+              >
+                Direct contact details are not configured yet. Please visit the reception desk during clinic hours.
+              </div>
+            )}
+
+            <Button
+              type="button"
+              variant="outline"
+              onClick={handleClose}
+              className="w-full h-10 rounded-xl text-xs font-semibold"
+            >
+              Close
+            </Button>
+          </div>
+        ) : submitted ? (
           <div className="py-8 text-center space-y-5">
             <CheckCircle2
               className="h-14 w-14 mx-auto animate-in zoom-in-75"

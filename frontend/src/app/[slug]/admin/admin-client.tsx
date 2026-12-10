@@ -150,6 +150,8 @@ function OnlyDoctorAdminWrapper({
     degree: initialWebsite.degree || "",
     specialization: initialWebsite.specialization || "",
     yearsOfExperience: initialWebsite.yearsOfExperience || 0,
+    newCaseFee: initialWebsite.newCaseFee,
+    oldCaseFee: initialWebsite.oldCaseFee,
     whatsApp: initialWebsite.whatsApp || "",
     email: initialWebsite.email || "",
     phone: initialWebsite.phone || "",
@@ -172,14 +174,19 @@ function OnlyDoctorAdminWrapper({
 
   const handleSave = async (updated: Partial<OnlyDoctorData>) => {
     try {
-      const res = await apiClient.patch<{ success: boolean; message?: string }>(`/doctors/me`, updated);
+      const targetDocParam = initialWebsite.doctorId
+        ? `?doctorId=${encodeURIComponent(initialWebsite.doctorId)}`
+        : "";
+      const res = await apiClient.patch<{ success: boolean; message?: string }>(
+        `/doctors/me${targetDocParam}`,
+        updated
+      );
       if (res.success) {
         toast.success(res.message || "Settings updated successfully.");
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to update settings";
       toast.error(msg);
-      throw err;
     }
   };
 
@@ -303,7 +310,7 @@ function HospitalAdminWrapper({
   }, []);
 
   const hospitalData: HospitalData = {
-    id: initialWebsite.slug,
+    id: initialWebsite.organizationId || initialWebsite.slug,
     name: initialWebsite.organizationName,
     slug: initialWebsite.slug,
     type: initialWebsite.organizationType || "HOSPITAL",
@@ -328,22 +335,43 @@ function HospitalAdminWrapper({
 
   const handleSaveHospital = async (updated: Partial<HospitalData>) => {
     try {
-      const res = await apiClient.patch<{ success: boolean; message?: string }>(`/organizations/me`, updated);
+      const targetOrgParam = initialWebsite.organizationId
+        ? `?organizationId=${encodeURIComponent(initialWebsite.organizationId)}`
+        : "";
+      const res = await apiClient.patch<{ success: boolean; message?: string }>(
+        `/organizations/me${targetOrgParam}`,
+        updated
+      );
       if (res.success) {
         toast.success(res.message || "Hospital settings and theme updated successfully.");
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to update hospital settings";
       toast.error(msg);
-      throw err;
     }
   };
 
   const handleAddDoctor = async (doctorData: Partial<HospitalDoctorItem>) => {
     try {
-      await apiClient.post(`/doctors`, doctorData);
-    } catch (err) {
-      console.warn("Doctor creation fallback:", err);
+      const payload = {
+        ...doctorData,
+        organizationId:
+          (doctorData as any).organizationId ||
+          initialWebsite.organizationId ||
+          undefined,
+      };
+      const res = await apiClient.post<{ success: boolean; message?: string; data?: { doctor?: any } }>(
+        `/doctors`,
+        payload
+      );
+      if (res.success && res.data?.doctor) {
+        toast.success(res.message || "Doctor registered successfully.");
+      }
+      return res;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Failed to register doctor";
+      toast.error(msg);
+      throw err;
     }
   };
 

@@ -11,8 +11,11 @@ import {
   aiUpdateLiveContentSchema,
   AiTargetType,
 } from "@/validations/ai";
-import { Doctor, Organization } from "@/models";
 import { UserRole } from "@/types";
+import {
+  resolveDoctorByIdOrSlug,
+  resolveOrganizationByIdOrSlug,
+} from "@/utils/entity-resolver";
 
 export const aiRouter = Router();
 
@@ -35,13 +38,13 @@ async function requireAiTargetAccess(
     const targetId = req.body?.targetId || req.params?.targetId;
     if (targetId && !mongoose.Types.ObjectId.isValid(targetId)) {
       if (targetType === AiTargetType.HOSPITAL) {
-        const org = await Organization.findOne({ slug: targetId.toLowerCase() });
+        const org = await resolveOrganizationByIdOrSlug(targetId);
         if (org) {
           if (req.params?.targetId) req.params.targetId = org._id.toString();
           if (req.body?.targetId) req.body.targetId = org._id.toString();
         }
       } else {
-        const doc = await Doctor.findOne({ slug: targetId.toLowerCase() });
+        const doc = await resolveDoctorByIdOrSlug(targetId);
         if (doc) {
           if (req.params?.targetId) req.params.targetId = doc._id.toString();
           if (req.body?.targetId) req.body.targetId = doc._id.toString();
@@ -61,13 +64,7 @@ async function requireAiTargetAccess(
 
   try {
     if (targetType === AiTargetType.HOSPITAL) {
-      let org: any = null;
-      if (mongoose.Types.ObjectId.isValid(targetId)) {
-        org = await Organization.findById(targetId);
-      }
-      if (!org) {
-        org = await Organization.findOne({ slug: targetId });
-      }
+      const org = await resolveOrganizationByIdOrSlug(targetId);
       if (!org) {
         res.status(404).json({ success: false, error: "Organization not found", code: "NOT_FOUND" });
         return;
@@ -93,13 +90,12 @@ async function requireAiTargetAccess(
     }
 
     if (targetType === AiTargetType.ONLY_DOCTOR || targetType === AiTargetType.HOSPITAL_DOCTOR) {
-      let doctor: any = null;
-      if (mongoose.Types.ObjectId.isValid(targetId)) {
-        doctor = await Doctor.findById(targetId);
-      }
-      if (!doctor) {
-        doctor = await Doctor.findOne({ slug: targetId });
-      }
+      const doctor = await resolveDoctorByIdOrSlug(
+        targetId,
+        targetType === AiTargetType.HOSPITAL_DOCTOR && user.role === UserRole.HOSPITAL_ADMIN
+          ? user.organizationId
+          : undefined
+      );
       if (!doctor) {
         res.status(404).json({ success: false, error: "Doctor not found", code: "NOT_FOUND" });
         return;

@@ -23,10 +23,51 @@ import {
   PlatformConfig,
   ChatbotConversation,
 } from "@/models";
+import {
+  resolveDoctorByIdOrSlug,
+  resolveOrganizationByIdOrSlug,
+} from "@/utils/entity-resolver";
 import { logAuditEvent } from "@/services/audit.service";
 import { RESERVED_SLUGS } from "@/constants/healthcare";
 
 export const doctorRouter = Router();
+
+/**
+ * Resolves the target Doctor profile for /me endpoints:
+ * - For ONLY_DOCTOR / HOSPITAL_DOCTOR: strictly scoped to their own linked profile (with DB userId fallback).
+ * - For SUPERADMIN: resolves via explicit doctorId / targetSlug context when managing a tenant admin portal.
+ */
+async function resolveTargetDoctorForMe(req: Request): Promise<any | null> {
+  const user = req.user!;
+  if (user.role === UserRole.SUPERADMIN) {
+    const rawTarget =
+      (typeof req.query.doctorId === "string" && req.query.doctorId.trim()) ||
+      (typeof req.body?.targetDoctorId === "string" && req.body.targetDoctorId.trim()) ||
+      (typeof req.headers["x-tenant-doctor-id"] === "string" && req.headers["x-tenant-doctor-id"].trim()) ||
+      (typeof req.query.targetSlug === "string" && req.query.targetSlug.trim()) ||
+      "";
+    if (!rawTarget) return null;
+    return resolveDoctorByIdOrSlug(rawTarget);
+  }
+
+  if (user.doctorProfileId) {
+    const byToken = await Doctor.findById(user.doctorProfileId);
+    if (byToken) return byToken;
+  }
+
+  const dbUser = await User.findById(user.userId).select("doctorProfileId");
+  if (dbUser?.doctorProfileId) {
+    const byDbUser = await Doctor.findById(dbUser.doctorProfileId);
+    if (byDbUser) return byDbUser;
+  }
+
+  const byOwner = await Doctor.findOne({ userId: user.userId });
+  if (byOwner && dbUser && !dbUser.doctorProfileId) {
+    dbUser.doctorProfileId = byOwner._id as any;
+    await dbUser.save().catch(() => {});
+  }
+  return byOwner || null;
+}
 
 /**
  * GET /api/v1/doctors/me
@@ -37,19 +78,13 @@ doctorRouter.get(
   requireAuthenticatedUser,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const user = req.user!;
-      if (!user.doctorProfileId) {
+      const doctor = await resolveTargetDoctorForMe(req);
+      if (!doctor) {
         res.status(404).json({
           success: false,
           error: "No doctor profile associated with current user",
           code: "DOCTOR_PROFILE_NOT_FOUND",
         });
-        return;
-      }
-
-      const doctor = await Doctor.findById(user.doctorProfileId);
-      if (!doctor) {
-        res.status(404).json({ success: false, error: "Doctor profile not found", code: "NOT_FOUND" });
         return;
       }
 
@@ -105,18 +140,13 @@ doctorRouter.patch(
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const user = req.user!;
-      if (!user.doctorProfileId) {
+      const doctor = await resolveTargetDoctorForMe(req);
+      if (!doctor) {
         res.status(404).json({
           success: false,
           error: "No doctor profile associated with current user",
           code: "DOCTOR_PROFILE_NOT_FOUND",
         });
-        return;
-      }
-
-      const doctor = await Doctor.findById(user.doctorProfileId);
-      if (!doctor) {
-        res.status(404).json({ success: false, error: "Doctor profile not found", code: "NOT_FOUND" });
         return;
       }
 
@@ -458,13 +488,30 @@ doctorRouter.post(
 
       // Hospital Admin can only create doctors under their own organization
       if (req.user?.role === UserRole.HOSPITAL_ADMIN) {
-        if (!req.user.organizationId || validated.organizationId !== req.user.organizationId.toString()) {
+        if (!req.user.organizationId) {
           res.status(403).json({
             success: false,
             error: "Forbidden: You can only register doctors under your own hospital organization",
             code: "ORGANIZATION_MISMATCH",
           });
           return;
+        }
+        if (validated.organizationId) {
+          const resolvedOrg = await resolveOrganizationByIdOrSlug(validated.organizationId, {
+            lean: true,
+            select: "_id",
+          });
+          if (!resolvedOrg || resolvedOrg._id.toString() !== req.user.organizationId.toString()) {
+            res.status(403).json({
+              success: false,
+              error: "Forbidden: You can only register doctors under your own hospital organization",
+              code: "ORGANIZATION_MISMATCH",
+            });
+            return;
+          }
+          validated.organizationId = resolvedOrg._id.toString();
+        } else {
+          validated.organizationId = req.user.organizationId.toString();
         }
       }
 
@@ -632,14 +679,11 @@ doctorRouter.patch(
         return;
       }
 
-      let doctor: any = null;
       const paramId = String(req.params.id || "");
-      if (mongoose.Types.ObjectId.isValid(paramId)) {
-        doctor = await Doctor.findById(paramId);
-      }
-      if (!doctor) {
-        doctor = await Doctor.findOne({ slug: paramId.toLowerCase() });
-      }
+      const doctor = await resolveDoctorByIdOrSlug(
+        paramId,
+        req.user?.role === UserRole.HOSPITAL_ADMIN ? req.user.organizationId : undefined
+      );
       if (!doctor) {
         res.status(404).json({ success: false, error: "Doctor not found", code: "NOT_FOUND" });
         return;
@@ -723,14 +767,11 @@ doctorRouter.delete(
   requireDoctorAccess,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
-      let doctor: any = null;
       const paramId = String(req.params.id || "");
-      if (mongoose.Types.ObjectId.isValid(paramId)) {
-        doctor = await Doctor.findById(paramId);
-      }
-      if (!doctor) {
-        doctor = await Doctor.findOne({ slug: paramId.toLowerCase() });
-      }
+      const doctor = await resolveDoctorByIdOrSlug(
+        paramId,
+        req.user?.role === UserRole.HOSPITAL_ADMIN ? req.user.organizationId : undefined
+      );
       if (!doctor) {
         res.status(404).json({ success: false, error: "Doctor not found", code: "NOT_FOUND" });
         return;

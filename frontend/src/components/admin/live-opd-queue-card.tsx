@@ -132,21 +132,21 @@ export function LiveOpdQueueCard({
   const activeSlotObj = summary?.slots.find((s) => s.slotKey === (selectedSlotKey || summary.activeSlotKey));
 
   return (
-    <Card className="bg-gradient-to-r from-slate-900 via-slate-800 to-slate-900 text-white border-slate-700 rounded-2xl shadow-sm overflow-hidden">
+    <Card className="bg-white border-slate-200 rounded-xl shadow-2xs overflow-hidden">
       <CardContent className="p-4 sm:p-5 space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-100">
           <div className="flex items-center gap-3 flex-wrap">
-            <div className="h-10 w-10 rounded-xl bg-emerald-500/20 border border-emerald-400/30 flex items-center justify-center shrink-0">
-              <Activity className="h-5 w-5 text-emerald-400" />
+            <div className="h-10 w-10 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-center shrink-0">
+              <Activity className="h-5 w-5 text-[#1a76d1]" />
             </div>
             <div>
               <div className="flex items-center gap-2 flex-wrap">
-                <h3 className="text-sm font-bold tracking-tight">Live OPD Queue</h3>
-                <Badge className="bg-emerald-500/20 text-emerald-300 border-emerald-500/30 text-[10px]">
+                <h3 className="text-sm font-bold text-slate-900 tracking-tight">Live OPD Queue</h3>
+                <Badge variant="outline" className="bg-blue-50 text-[#1560aa] border-blue-200 text-[10px] font-semibold">
                   Today • {summary?.dateKey || "Live"}
                 </Badge>
               </div>
-              <p className="text-[11px] text-slate-300">
+              <p className="text-xs text-slate-500 mt-0.5">
                 Real-time token board &amp; slot capacity control (automatically skips cancelled appointments)
               </p>
             </div>
@@ -162,7 +162,8 @@ export function LiveOpdQueueCard({
                   setSelectedSlotKey("");
                   onDoctorChange?.(nextId);
                 }}
-                className="h-8 rounded-lg border border-slate-600 bg-slate-800 px-2.5 text-xs text-white outline-none focus:border-emerald-400"
+                aria-label="Select doctor for Live OPD Queue"
+                className="h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 outline-none focus:ring-1 focus:ring-[#1a76d1] focus:border-[#1a76d1]"
               >
                 {doctorOptions.map((doc) => (
                   <option key={doc.id} value={doc.id}>
@@ -176,7 +177,8 @@ export function LiveOpdQueueCard({
               <select
                 value={selectedSlotKey || summary.activeSlotKey}
                 onChange={(e) => setSelectedSlotKey(e.target.value)}
-                className="h-8 rounded-lg border border-slate-600 bg-slate-800 px-2.5 text-xs text-white outline-none focus:border-emerald-400"
+                aria-label="Select time slot for Live OPD Queue"
+                className="h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 outline-none focus:ring-1 focus:ring-[#1a76d1] focus:border-[#1a76d1]"
               >
                 {summary.slots.map((sl) => (
                   <option key={sl.slotKey} value={sl.slotKey}>
@@ -190,13 +192,13 @@ export function LiveOpdQueueCard({
             <Button
               type="button"
               size="sm"
-              variant="ghost"
+              variant="outline"
               disabled={loading}
               onClick={fetchQueue}
-              className="h-8 w-8 p-0 text-slate-300 hover:text-white hover:bg-white/10"
+              className="h-8 w-8 p-0 border-slate-200 text-slate-600 hover:text-[#1560aa] hover:bg-blue-50"
               title="Refresh live queue"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin text-[#1a76d1]" : ""}`} />
             </Button>
 
             <Button
@@ -204,7 +206,7 @@ export function LiveOpdQueueCard({
               size="sm"
               disabled={advancing || (!summary?.nextTokenNumber && !summary?.currentServingToken)}
               onClick={handleCallNext}
-              className="h-8 px-3.5 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-bold text-xs flex items-center gap-1.5 disabled:opacity-50"
+              className="h-8 px-3.5 rounded-lg bg-[#1a76d1] hover:bg-[#1560aa] text-white font-semibold text-xs flex items-center gap-1.5 shadow-xs disabled:opacity-50"
             >
               <span>
                 {advancing
@@ -220,68 +222,74 @@ export function LiveOpdQueueCard({
           </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
-          <div className="rounded-xl bg-white/10 border border-white/10 px-3.5 py-2.5">
-            <span className="text-[10px] uppercase tracking-wider text-emerald-300 font-semibold block">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div className="rounded-xl bg-blue-50/60 border border-blue-200 px-3.5 py-2.5">
+            <span className="text-[10px] uppercase tracking-wider text-[#1560aa] font-semibold block">
               Now Serving
             </span>
             <div className="flex items-baseline gap-2 mt-0.5">
-              <span className="text-xl font-black font-mono text-white">
+              <span className="text-lg font-extrabold font-mono text-slate-900">
                 {summary && summary.currentServingToken > 0
                   ? `Token #${summary.currentServingToken}`
                   : "Not Started"}
               </span>
             </div>
-            {summary?.currentPatientName && (
-              <span className="text-[11px] text-slate-300 truncate block">
-                {summary.currentPatientName}
-              </span>
-            )}
+            <span className="text-[11px] text-slate-500 truncate block">
+              {summary?.currentPatientName || "Waiting to start OPD"}
+            </span>
           </div>
 
-          <div className="rounded-xl bg-white/10 border border-white/10 px-3.5 py-2.5">
-            <span className="text-[10px] uppercase tracking-wider text-sky-300 font-semibold block">
+          <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5">
+            <span className="text-[10px] uppercase tracking-wider text-sky-700 font-semibold block">
               Next In Queue
             </span>
-            <span className="text-xl font-black font-mono text-white block mt-0.5">
+            <span className="text-lg font-extrabold font-mono text-slate-900 block mt-0.5">
               {summary?.nextTokenNumber ? `Token #${summary.nextTokenNumber}` : "—"}
             </span>
-            <span className="text-[11px] text-slate-300 truncate block">
+            <span className="text-[11px] text-slate-500 truncate block">
               {summary?.nextPatientName || "No patient waiting"}
             </span>
           </div>
 
-          <div className="rounded-xl bg-white/10 border border-white/10 px-3.5 py-2.5">
-            <span className="text-[10px] uppercase tracking-wider text-amber-300 font-semibold flex items-center gap-1">
+          <div className="rounded-xl bg-amber-50/50 border border-amber-200 px-3.5 py-2.5">
+            <span className="text-[10px] uppercase tracking-wider text-amber-700 font-semibold flex items-center gap-1">
               <Users className="h-3 w-3" />
               Waiting / Done
             </span>
-            <span className="text-xl font-black text-white block mt-0.5">
+            <span className="text-lg font-extrabold text-slate-900 block mt-0.5">
               {summary?.waitingCount ?? 0}{" "}
-              <span className="text-xs font-normal text-slate-300">
+              <span className="text-xs font-medium text-slate-600">
                 waiting • {summary?.completedCount ?? 0} done
               </span>
             </span>
-            <span className="text-[11px] text-slate-400 flex items-center gap-2">
-              <span className="inline-flex items-center gap-0.5">
-                <XCircle className="h-3 w-3 text-rose-400" /> {summary?.cancelledCount ?? 0} cancelled
+            <span className="text-[11px] text-slate-500 flex items-center gap-2">
+              <span className="inline-flex items-center gap-0.5 text-rose-600 font-medium">
+                <XCircle className="h-3 w-3 text-rose-500" /> {summary?.cancelledCount ?? 0} cancelled
               </span>
             </span>
           </div>
 
-          <div className="rounded-xl bg-white/10 border border-white/10 px-3.5 py-2.5">
-            <span className="text-[10px] uppercase tracking-wider text-violet-300 font-semibold flex items-center gap-1">
+          <div className="rounded-xl bg-emerald-50/40 border border-emerald-200 px-3.5 py-2.5">
+            <span className="text-[10px] uppercase tracking-wider text-emerald-700 font-semibold flex items-center gap-1">
               <CheckCircle2 className="h-3 w-3" />
               Slot Capacity
             </span>
-            <span className="text-xl font-black font-mono text-white block mt-0.5">
+            <span className="text-lg font-extrabold font-mono text-slate-900 block mt-0.5">
               {activeSlotObj
                 ? activeSlotObj.maxPatients !== null
                   ? `${activeSlotObj.bookedCount}/${activeSlotObj.maxPatients}`
                   : `${activeSlotObj.bookedCount} / ∞`
                 : "—"}
             </span>
-            <span className="text-[11px] text-slate-300 block">
+            <span
+              className={`text-[11px] block font-medium ${
+                activeSlotObj?.isFull
+                  ? "text-rose-600"
+                  : activeSlotObj?.remainingSeats !== null
+                  ? "text-emerald-700"
+                  : "text-slate-500"
+              }`}
+            >
               {activeSlotObj
                 ? activeSlotObj.isFull
                   ? "Slot Capacity Full"

@@ -26,6 +26,8 @@ import {
   ShieldCheck,
   Lock,
   XCircle,
+  ChevronDown,
+  Check,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { AdminShell, NavItem } from "../admin-shell";
@@ -36,7 +38,6 @@ import { Card, CardHeader, CardTitle, CardContent, CardDescription, CardFooter }
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
-import { Table, TableHeader, TableRow, TableHead, TableBody, TableCell } from "@/components/ui/table";
 import { DataTable, ColumnDef } from "@/components/ui/data-table";
 import { FormField } from "@/components/forms/form-field";
 import { PhoneInput } from "@/components/ui/phone-input";
@@ -149,7 +150,7 @@ interface HospitalAdminProps {
   initialDoctors?: HospitalDoctorItem[];
   initialAppointments?: AppointmentItem[];
   onSaveHospital?: (updated: Partial<HospitalData>) => Promise<void>;
-  onAddDoctor?: (doctorData: Partial<HospitalDoctorItem>) => Promise<void>;
+  onAddDoctor?: (doctorData: Partial<HospitalDoctorItem>) => Promise<any>;
   onUpdateDoctor?: (id: string, updated: Partial<HospitalDoctorItem>) => Promise<void>;
   onToggleDoctorStatus?: (id: string, newStatus: "ACTIVE" | "INACTIVE") => Promise<void>;
   onUpdateAppointmentStatus?: (id: string, status: string) => Promise<void>;
@@ -191,6 +192,26 @@ export function HospitalAdmin({
   const [approvingDoctorId, setApprovingDoctorId] = React.useState<string | null>(null);
 
   const [aiTargetDocId, setAiTargetDocId] = React.useState<string | null>(null);
+  const [websiteMenuOpen, setWebsiteMenuOpen] = React.useState(false);
+  const websiteMenuRef = React.useRef<HTMLDivElement | null>(null);
+
+  React.useEffect(() => {
+    if (!websiteMenuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (websiteMenuRef.current && !websiteMenuRef.current.contains(e.target as Node)) {
+        setWebsiteMenuOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setWebsiteMenuOpen(false);
+    };
+    document.addEventListener("mousedown", handleOutside);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [websiteMenuOpen]);
 
   const pendingDoctors = React.useMemo(
     () => doctors.filter((d) => d.approvalStatus === "PENDING"),
@@ -836,14 +857,28 @@ export function HospitalAdmin({
 
     const docToCreate = {
       ...newDoctor,
+      organizationId: hospital.id,
       slug: docSlug,
       status: "ACTIVE" as const,
     };
 
+    let createdDoctor: any = null;
     if (onAddDoctor) {
-      await onAddDoctor(docToCreate);
+      try {
+        const res: any = await onAddDoctor(docToCreate);
+        createdDoctor = res?.data?.doctor || res?.doctor || null;
+      } catch {
+        return;
+      }
     }
-    setDoctors((prev) => [...prev, { ...docToCreate, id: `doc-${Date.now()}` } as HospitalDoctorItem]);
+    setDoctors((prev) => [
+      ...prev,
+      {
+        ...docToCreate,
+        id: createdDoctor?._id || createdDoctor?.id || `doc-${Date.now()}`,
+        slug: createdDoctor?.slug || docSlug,
+      } as HospitalDoctorItem,
+    ]);
     setAddDoctorOpen(false);
     setNewDoctor({
       doctorName: "",
@@ -1007,41 +1042,15 @@ export function HospitalAdmin({
                 View All
               </Button>
             </CardHeader>
-            <CardContent>
-              {doctors.length === 0 ? (
-                <div className="text-center py-8 text-xs text-slate-500">
-                  No doctors registered yet.
-                </div>
-              ) : (
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Doctor</TableHead>
-                      <TableHead>Specialization</TableHead>
-                      <TableHead>Experience</TableHead>
-                      <TableHead>Website Link</TableHead>
-                      <TableHead>Status</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {doctors.slice(0, 5).map((doc) => (
-                      <TableRow key={doc.id}>
-                        <TableCell className="font-semibold text-slate-900 text-xs">Dr. {doc.doctorName}</TableCell>
-                        <TableCell className="text-xs text-slate-700">{doc.specialization}</TableCell>
-                        <TableCell className="text-xs text-slate-700">{doc.yearsOfExperience ? `${doc.yearsOfExperience}y` : "—"}</TableCell>
-                        <TableCell className="font-mono text-xs text-slate-600">
-                          /{hospital.slug}/{doc.slug}
-                        </TableCell>
-                        <TableCell>
-                          <Badge variant={doc.status === "ACTIVE" ? "success" : "secondary"} className="text-[10px]">
-                            {doc.status}
-                          </Badge>
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              )}
+            <CardContent className="p-6">
+              <DataTable
+                columns={doctorColumns}
+                data={doctors}
+                searchPlaceholder="Search doctor, specialization, slug..."
+                pageSize={5}
+                exportFileName="hospital_doctors"
+                emptyMessage="No doctors registered yet."
+              />
             </CardContent>
           </Card>
         </div>
@@ -1093,7 +1102,7 @@ export function HospitalAdmin({
                 rows={5}
                 value={hospital.about || ""}
                 onChange={(e) => setHospital({ ...hospital, about: e.target.value })}
-                className="w-full text-sm rounded-md border border-input p-3 shadow-xs"
+                className="w-full text-sm rounded-md border border-input bg-white p-3 shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1a76d1]/25 focus-visible:border-[#1a76d1]"
               />
             </FormField>
           </CardContent>
@@ -2011,6 +2020,7 @@ export function HospitalAdmin({
       {activeTab === "aichats" && (
         <AIChatHistoryView
           portalType="HOSPITAL"
+          organizationId={hospital.id}
           doctorList={doctors.map((d) => ({
             id: d.id,
             name: d.doctorName,
@@ -2021,7 +2031,7 @@ export function HospitalAdmin({
 
       {/* TAB: AI CONTENT & COPY */}
       {activeTab === "ai" && (
-        <div className="max-w-4xl space-y-4">
+        <div className="max-w-6xl space-y-4">
           <Card className="bg-white border-slate-200 p-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
@@ -2035,21 +2045,110 @@ export function HospitalAdmin({
 
               <div className="flex items-center gap-2">
                 <span className="text-xs font-semibold text-slate-600">Website:</span>
-                <select
-                  value={aiTargetDocId || "hospital"}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setAiTargetDocId(val === "hospital" ? null : val);
-                  }}
-                  className="text-xs border border-slate-300 rounded-md px-3 py-1.5 bg-white text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-[#1a76d1]"
-                >
-                  <option value="hospital">🏥 {hospital.name} (Hospital Facility Website)</option>
-                  {doctors.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      👨‍⚕️ Dr. {d.doctorName} ({d.specialization})
-                    </option>
-                  ))}
-                </select>
+                <div className="relative" ref={websiteMenuRef}>
+                  <button
+                    type="button"
+                    onClick={() => setWebsiteMenuOpen((prev) => !prev)}
+                    aria-haspopup="listbox"
+                    aria-expanded={websiteMenuOpen}
+                    className={cn(
+                      "flex items-center justify-between gap-2.5 min-w-[270px] max-w-[360px] text-xs border rounded-lg px-3 py-1.5 bg-white text-slate-800 font-medium transition-colors shadow-2xs",
+                      websiteMenuOpen
+                        ? "border-[#1a76d1] ring-2 ring-[#1a76d1]/20"
+                        : "border-slate-300 hover:border-[#1a76d1]/60 focus:outline-none focus:border-[#1a76d1] focus:ring-2 focus:ring-[#1a76d1]/20"
+                    )}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      {aiTargetDocId ? (
+                        <Stethoscope className="h-3.5 w-3.5 text-[#1a76d1] shrink-0" />
+                      ) : (
+                        <Building2 className="h-3.5 w-3.5 text-[#1a76d1] shrink-0" />
+                      )}
+                      <span className="truncate">
+                        {aiTargetDocId
+                          ? (() => {
+                              const selectedDoc = doctors.find((d) => d.id === aiTargetDocId);
+                              return selectedDoc
+                                ? `Dr. ${selectedDoc.doctorName} (${selectedDoc.specialization})`
+                                : "Affiliated Doctor Website";
+                            })()
+                          : `${hospital.name} (Hospital Facility Website)`}
+                      </span>
+                    </span>
+                    <ChevronDown
+                      className={cn(
+                        "h-3.5 w-3.5 text-slate-500 shrink-0 transition-transform",
+                        websiteMenuOpen && "rotate-180 text-[#1a76d1]"
+                      )}
+                    />
+                  </button>
+
+                  {websiteMenuOpen && (
+                    <div
+                      role="listbox"
+                      aria-label="Select website to manage"
+                      className="absolute right-0 mt-1.5 w-[340px] max-w-[calc(100vw-2rem)] bg-white border border-slate-200 rounded-xl shadow-lg z-50 py-1 overflow-hidden"
+                    >
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={!aiTargetDocId}
+                        onClick={() => {
+                          setAiTargetDocId(null);
+                          setWebsiteMenuOpen(false);
+                        }}
+                        className={cn(
+                          "w-full flex items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors",
+                          !aiTargetDocId
+                            ? "bg-blue-50 text-[#1560aa] font-semibold"
+                            : "text-slate-700 hover:bg-slate-50"
+                        )}
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <Building2 className="h-3.5 w-3.5 text-[#1a76d1] shrink-0" />
+                          <span className="truncate">{hospital.name} (Hospital Facility Website)</span>
+                        </span>
+                        {!aiTargetDocId && <Check className="h-3.5 w-3.5 text-[#1a76d1] shrink-0" />}
+                      </button>
+
+                      {doctors.length > 0 && (
+                        <div className="my-1 border-t border-slate-100" />
+                      )}
+
+                      <div className="max-h-64 overflow-y-auto">
+                        {doctors.map((d) => {
+                          const isSelected = aiTargetDocId === d.id;
+                          return (
+                            <button
+                              key={d.id}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              onClick={() => {
+                                setAiTargetDocId(d.id);
+                                setWebsiteMenuOpen(false);
+                              }}
+                              className={cn(
+                                "w-full flex items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors",
+                                isSelected
+                                  ? "bg-blue-50 text-[#1560aa] font-semibold"
+                                  : "text-slate-700 hover:bg-slate-50"
+                              )}
+                            >
+                              <span className="flex items-center gap-2 min-w-0">
+                                <Stethoscope className="h-3.5 w-3.5 text-[#1a76d1] shrink-0" />
+                                <span className="truncate">
+                                  Dr. {d.doctorName} ({d.specialization})
+                                </span>
+                              </span>
+                              {isSelected && <Check className="h-3.5 w-3.5 text-[#1a76d1] shrink-0" />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -2080,6 +2179,7 @@ export function HospitalAdmin({
               key={aiTargetDocId}
               targetType="HOSPITAL_DOCTOR"
               targetId={aiTargetDocId}
+              publicSlug={`${hospital.slug}/${doctors.find((d) => d.id === aiTargetDocId)?.slug || ""}`}
               practiceName={doctors.find((d) => d.id === aiTargetDocId)?.doctorName}
               galleryPhotos={hospital.galleryPhotos || []}
               isGalleryInherited={true}
@@ -2094,11 +2194,12 @@ export function HospitalAdmin({
               key={`hospital-main-${(hospital.specialties || hospital.departments || []).join("|")}`}
               targetType="HOSPITAL"
               targetId={hospital.id}
+              publicSlug={hospital.slug}
               practiceName={hospital.name}
+              organizationIdForReviews={hospital.id}
               galleryPhotos={hospital.galleryPhotos || []}
-              onGalleryChange={(assets) => {
-                setHospital((prev) => ({ ...prev, galleryPhotos: assets }));
-                handleUpdateHospital({ galleryPhotos: assets });
+              onSaveGallery={async (assets) => {
+                await handleUpdateHospital({ galleryPhotos: assets });
               }}
               hasDoctorsSection={approvedDoctors.length > 0}
               onPublished={() => {

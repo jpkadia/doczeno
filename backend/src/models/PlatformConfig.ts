@@ -7,12 +7,23 @@ export interface IOnboardingCategoriesConfig {
   hospitalDoctor: boolean;
 }
 
+export interface IDefaultWebsiteControlsConfig {
+  isWebsiteChatbotEnabled: boolean;
+  isAdminChatbotEnabled: boolean;
+  isFormBookingEnabled: boolean;
+  isChatbotBookingEnabled: boolean;
+  isAppointmentTrackingBoxEnabled: boolean;
+  isChatbotTrackingEnabled: boolean;
+  isAiRegenerateEnabled: boolean;
+}
+
 export interface IPlatformConfig extends Document {
   platformDomain: string;
   platformName: string;
   supportEmail?: string;
   deletedDoctorsCount: number;
   onboardingCategories: IOnboardingCategoriesConfig;
+  defaultWebsiteControls: IDefaultWebsiteControlsConfig;
   updatedBy?: mongoose.Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
@@ -49,6 +60,15 @@ const PlatformConfigSchema = new Schema<IPlatformConfig>(
       onlyDoctor: { type: Boolean, default: true },
       hospital: { type: Boolean, default: true },
       hospitalDoctor: { type: Boolean, default: true },
+    },
+    defaultWebsiteControls: {
+      isWebsiteChatbotEnabled: { type: Boolean, default: true },
+      isAdminChatbotEnabled: { type: Boolean, default: true },
+      isFormBookingEnabled: { type: Boolean, default: true },
+      isChatbotBookingEnabled: { type: Boolean, default: true },
+      isAppointmentTrackingBoxEnabled: { type: Boolean, default: true },
+      isChatbotTrackingEnabled: { type: Boolean, default: true },
+      isAiRegenerateEnabled: { type: Boolean, default: false },
     },
     updatedBy: {
       type: Schema.Types.ObjectId,

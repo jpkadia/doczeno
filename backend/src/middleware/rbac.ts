@@ -2,6 +2,10 @@ import { Request, Response, NextFunction } from "express";
 import mongoose from "mongoose";
 import { UserRole } from "@/types";
 import { Doctor, Website } from "@/models";
+import {
+  resolveDoctorByIdOrSlug,
+  resolveOrganizationByIdOrSlug,
+} from "@/utils/entity-resolver";
 
 export function requireRole(allowedRoles: UserRole[]) {
   return (req: Request, res: Response, next: NextFunction): void => {
@@ -56,10 +60,18 @@ export async function requireOrganizationAccess(
 
   if (
     user.role === UserRole.HOSPITAL_ADMIN &&
-    user.organizationId &&
-    user.organizationId.toString() === targetOrgId.toString()
+    user.organizationId
   ) {
-    return next();
+    if (user.organizationId.toString() === targetOrgId.toString()) {
+      return next();
+    }
+    const resolvedOrg = await resolveOrganizationByIdOrSlug(targetOrgId.toString(), {
+      lean: true,
+      select: "_id",
+    });
+    if (resolvedOrg && resolvedOrg._id.toString() === user.organizationId.toString()) {
+      return next();
+    }
   }
 
   res.status(403).json({
@@ -110,13 +122,10 @@ export async function requireDoctorAccess(
   // Hospital Admin accessing a doctor in their hospital
   if (user.role === UserRole.HOSPITAL_ADMIN && user.organizationId) {
     try {
-      let doctor: any = null;
-      if (mongoose.Types.ObjectId.isValid(targetDoctorId)) {
-        doctor = await Doctor.findById(targetDoctorId);
-      }
-      if (!doctor) {
-        doctor = await Doctor.findOne({ slug: String(targetDoctorId).toLowerCase() });
-      }
+      const doctor = await resolveDoctorByIdOrSlug(targetDoctorId, user.organizationId, {
+        lean: true,
+        select: "_id organizationId",
+      });
       if (
         doctor &&
         doctor.organizationId &&

@@ -4,6 +4,10 @@ import { Review, Doctor, Organization } from "@/models";
 import { UserRole } from "@/types";
 import { geminiService } from "@/services/gemini.service";
 import { logAuditEvent } from "@/services/audit.service";
+import {
+  resolveDoctorByIdOrSlug,
+  resolveOrganizationByIdOrSlug,
+} from "@/utils/entity-resolver";
 
 export const reviewRouter = Router();
 
@@ -20,8 +24,24 @@ reviewRouter.get(
       const filter: Record<string, unknown> = {};
 
       if (user.role === UserRole.SUPERADMIN) {
-        if (req.query.organizationId) filter.organizationId = req.query.organizationId;
-        if (req.query.doctorId) filter.doctorId = req.query.doctorId;
+        const hasDoctorId = typeof req.query.doctorId === "string" && req.query.doctorId.trim().length > 0;
+        const hasOrgId = typeof req.query.organizationId === "string" && req.query.organizationId.trim().length > 0;
+        if (!hasDoctorId && !hasOrgId) {
+          res.status(400).json({
+            success: false,
+            error: "doctorId or organizationId is required when querying reviews as Superadmin",
+            code: "TENANT_SCOPE_REQUIRED",
+          });
+          return;
+        }
+        if (hasDoctorId) {
+          filter.doctorId = (req.query.doctorId as string).trim();
+        } else if (hasOrgId) {
+          filter.organizationId = (req.query.organizationId as string).trim();
+          if (req.query.scope === "hospital") {
+            filter.$or = [{ doctorId: null }, { doctorId: { $exists: false } }];
+          }
+        }
       } else if (user.role === UserRole.HOSPITAL_ADMIN) {
         if (!user.organizationId) {
           res.status(403).json({ success: false, error: "Missing organization assignment", code: "FORBIDDEN" });
@@ -41,12 +61,22 @@ reviewRouter.get(
         } else if (req.query.scope === "hospital") {
           filter.$or = [{ doctorId: null }, { doctorId: { $exists: false } }];
         }
-      } else if (user.role === UserRole.HOSPITAL_DOCTOR || user.role === UserRole.ONLY_DOCTOR) {
+      } else if (user.role === UserRole.HOSPITAL_DOCTOR) {
         if (!user.doctorProfileId) {
           res.status(403).json({ success: false, error: "Missing doctor profile link", code: "FORBIDDEN" });
           return;
         }
         filter.doctorId = user.doctorProfileId;
+        if (user.organizationId) {
+          filter.organizationId = user.organizationId;
+        }
+      } else if (user.role === UserRole.ONLY_DOCTOR) {
+        if (!user.doctorProfileId) {
+          res.status(403).json({ success: false, error: "Missing doctor profile link", code: "FORBIDDEN" });
+          return;
+        }
+        filter.doctorId = user.doctorProfileId;
+        filter.$or = [{ organizationId: null }, { organizationId: { $exists: false } }];
       } else {
         res.status(403).json({ success: false, error: "Access denied", code: "FORBIDDEN" });
         return;
@@ -110,8 +140,27 @@ reviewRouter.post(
       let doctorId = null;
 
       if (user.role === UserRole.SUPERADMIN) {
-        organizationId = req.body.organizationId || null;
-        doctorId = req.body.doctorId || null;
+        const rawOrgId = typeof req.body.organizationId === "string" ? req.body.organizationId.trim() : "";
+        const rawDocId = typeof req.body.doctorId === "string" ? req.body.doctorId.trim() : "";
+        if (!rawOrgId && !rawDocId) {
+          res.status(400).json({
+            success: false,
+            error: "doctorId or organizationId is required when creating a review as Superadmin",
+            code: "TENANT_SCOPE_REQUIRED",
+          });
+          return;
+        }
+        if (rawDocId) {
+          const targetDoc = await Doctor.findById(rawDocId).select("_id organizationId");
+          if (!targetDoc) {
+            res.status(404).json({ success: false, error: "Doctor not found", code: "NOT_FOUND" });
+            return;
+          }
+          doctorId = targetDoc._id;
+          organizationId = targetDoc.organizationId || (rawOrgId || null);
+        } else {
+          organizationId = rawOrgId;
+        }
       } else if (user.role === UserRole.HOSPITAL_ADMIN) {
         organizationId = user.organizationId;
         if (typeof req.body.doctorId === "string" && req.body.doctorId.trim()) {
@@ -403,24 +452,35 @@ reviewRouter.post(
           }
         }
       } else if (user.role === UserRole.SUPERADMIN) {
-        if (req.body.organizationId) {
-          type = "HOSPITAL";
-          organizationId = req.body.organizationId;
-          const org = await Organization.findById(req.body.organizationId);
-          if (org) {
-            hospitalName = org.name;
-            city = org.address?.city;
-          }
-        } else if (req.body.doctorId) {
+        const rawOrgId = typeof req.body.organizationId === "string" ? req.body.organizationId.trim() : "";
+        const rawDocId = typeof req.body.doctorId === "string" ? req.body.doctorId.trim() : "";
+        if (!rawOrgId && !rawDocId) {
+          res.status(400).json({
+            success: false,
+            error: "doctorId or organizationId is required when regenerating reviews as Superadmin",
+            code: "TENANT_SCOPE_REQUIRED",
+          });
+          return;
+        }
+        if (rawDocId) {
           type = "DOCTOR";
-          doctorId = req.body.doctorId;
-          const doc = await Doctor.findById(req.body.doctorId);
+          const doc = await resolveDoctorByIdOrSlug(rawDocId);
           if (doc) {
+            doctorId = doc._id;
+            organizationId = doc.organizationId || null;
             doctorName = doc.doctorName;
             specialization = doc.specialization;
             degree = doc.degree;
             clinicName = doc.clinicName;
             city = doc.address?.city;
+          }
+        } else if (rawOrgId) {
+          type = "HOSPITAL";
+          const org = await resolveOrganizationByIdOrSlug(rawOrgId);
+          if (org) {
+            organizationId = org._id;
+            hospitalName = org.name;
+            city = org.address?.city;
           }
         }
       }
@@ -443,14 +503,16 @@ reviewRouter.post(
         city,
       });
 
+      const limitedGenerated = generated.slice(0, 4);
+
       if (mode === "APPEND") {
         const existingCount = Object.keys(scopeQuery).length > 0
           ? await Review.countDocuments(scopeQuery)
           : 0;
-        if (existingCount + generated.length > 9) {
+        if (existingCount + limitedGenerated.length > 9) {
           res.status(400).json({
             success: false,
-            error: `Adding 4 AI reviews would exceed the maximum limit of 9 patient reviews (currently ${existingCount}/9).`,
+            error: `Adding ${limitedGenerated.length} AI reviews would exceed the maximum limit of 9 patient reviews (currently ${existingCount}/9).`,
             code: "MAX_REVIEWS_REACHED",
           });
           return;
@@ -459,7 +521,7 @@ reviewRouter.post(
         await Review.deleteMany(scopeQuery);
       }
 
-      const toInsert = generated.map((g) => ({
+      const toInsert = limitedGenerated.map((g) => ({
         organizationId,
         doctorId,
         patientName: g.patientName,

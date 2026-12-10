@@ -11,9 +11,7 @@ import {
   Database,
   DollarSign,
   Layers,
-  Loader2,
   RefreshCw,
-  Search,
   Zap,
   Building2,
   Stethoscope,
@@ -22,8 +20,7 @@ import {
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { DataTable, ColumnDef } from "@/components/ui/data-table";
 import { apiClient, ApiError } from "@/lib/api-client";
 
 interface GeminiSummaryKPIs {
@@ -148,8 +145,6 @@ export function GeminiAnalyticsView() {
   const [range, setRange] = React.useState<"24h" | "7d" | "30d" | "all">("7d");
   const [featureFilter, setFeatureFilter] = React.useState<string>("ALL");
   const [statusFilter, setStatusFilter] = React.useState<string>("ALL");
-  const [searchQuery, setSearchQuery] = React.useState<string>("");
-  const [page, setPage] = React.useState<number>(1);
   const [autoRefresh, setAutoRefresh] = React.useState<boolean>(false);
 
   // Data states
@@ -197,12 +192,11 @@ export function GeminiAnalyticsView() {
         "/superadmin/gemini-logs",
         {
           params: {
-            page,
-            limit: 15,
+            page: 1,
+            limit: 100,
             range,
             feature: featureFilter !== "ALL" ? featureFilter : undefined,
             status: statusFilter !== "ALL" ? statusFilter : undefined,
-            search: searchQuery.trim() || undefined,
           },
         }
       );
@@ -220,7 +214,7 @@ export function GeminiAnalyticsView() {
     } finally {
       setIsLoadingLogs(false);
     }
-  }, [page, range, featureFilter, statusFilter, searchQuery]);
+  }, [range, featureFilter, statusFilter]);
 
   // Initial and reactive loads
   React.useEffect(() => {
@@ -243,6 +237,128 @@ export function GeminiAnalyticsView() {
 
   // Format numbers nicely
   const formatNum = (num: number = 0) => num.toLocaleString();
+
+  const logColumns = React.useMemo<ColumnDef<GeminiApiLogItem>[]>(
+    () => [
+      {
+        key: "createdAt",
+        header: "Timestamp",
+        cell: (log) => (
+          <span className="font-mono text-[11px] text-slate-500 whitespace-nowrap">
+            {new Date(log.createdAt).toLocaleDateString()}{" "}
+            {new Date(log.createdAt).toLocaleTimeString([], {
+              hour: "2-digit",
+              minute: "2-digit",
+              second: "2-digit",
+            })}
+          </span>
+        ),
+      },
+      {
+        key: "feature",
+        header: "Feature",
+        accessorFn: (log) => getFeatureMeta(log.feature).label,
+        cell: (log) => {
+          const featureMeta = getFeatureMeta(log.feature);
+          return (
+            <Badge variant="outline" className={`text-[10px] ${featureMeta.color}`}>
+              {featureMeta.label}
+            </Badge>
+          );
+        },
+      },
+      {
+        key: "model",
+        header: "Model",
+        cell: (log) => (
+          <span className="font-mono text-[11px] text-slate-700 font-medium">{log.model}</span>
+        ),
+      },
+      {
+        key: "status",
+        header: "Status",
+        accessorFn: (log) =>
+          log.status === "SUCCESS" ? "200 OK" : log.errorCode || `${log.statusCode} FAIL`,
+        cell: (log) =>
+          log.status === "SUCCESS" ? (
+            <Badge
+              variant="outline"
+              className="bg-emerald-50 text-emerald-700 border-emerald-200 text-[10px] font-semibold"
+            >
+              200 OK
+            </Badge>
+          ) : (
+            <Badge
+              variant="outline"
+              className="bg-rose-50 text-rose-700 border-rose-200 text-[10px] font-semibold"
+            >
+              {log.errorCode || `${log.statusCode} FAIL`}
+            </Badge>
+          ),
+      },
+      {
+        key: "latencyMs",
+        header: "Latency",
+        cell: (log) => (
+          <span className="font-mono text-[11px] text-slate-600 whitespace-nowrap">
+            {log.latencyMs} ms
+          </span>
+        ),
+      },
+      {
+        key: "totalTokens",
+        header: "Tokens",
+        accessorFn: (log) => log.totalTokens || 0,
+        cell: (log) => (
+          <span className="font-mono text-[11px] text-slate-600 whitespace-nowrap">
+            {(log.totalTokens || 0).toLocaleString()}
+          </span>
+        ),
+      },
+      {
+        key: "tenant",
+        header: "Tenant Entity",
+        accessorFn: (log) =>
+          log.organizationId?.name ||
+          log.doctorId?.doctorName ||
+          log.userId?.email ||
+          "Global / Public",
+        cell: (log) =>
+          log.organizationId ? (
+            <span className="font-medium text-slate-800 text-[11px]">
+              {log.organizationId.name}
+            </span>
+          ) : log.doctorId ? (
+            <span className="font-medium text-slate-800 text-[11px]">
+              {log.doctorId.doctorName}
+            </span>
+          ) : log.userId ? (
+            <span className="text-slate-500 text-[11px]">{log.userId.email}</span>
+          ) : (
+            <span className="text-slate-400 italic text-[11px]">Global / Public</span>
+          ),
+      },
+      {
+        key: "actions",
+        header: "Details",
+        sortable: false,
+        headerClassName: "text-right",
+        cell: (log) => (
+          <div className="flex justify-end">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setSelectedLogForDetails(log)}
+              className="h-7 px-2 text-[11px] text-slate-600 hover:text-sky-600"
+            >
+              Inspect
+            </Button>
+          </div>
+        ),
+      },
+    ],
+    []
+  );
 
   return (
     <div className="space-y-6">
@@ -278,10 +394,7 @@ export function GeminiAnalyticsView() {
             ).map((opt) => (
               <button
                 key={opt.id}
-                onClick={() => {
-                  setRange(opt.id);
-                  setPage(1);
-                }}
+                onClick={() => setRange(opt.id)}
                 className={`px-3 py-1 rounded-md font-medium transition-all ${
                   range === opt.id
                     ? "bg-white text-slate-900 shadow-2xs font-semibold"
@@ -751,219 +864,56 @@ export function GeminiAnalyticsView() {
       {/* 5. Live Request Logs Table */}
       <Card className="bg-white border-slate-200 shadow-2xs">
         <CardHeader className="p-5 pb-3 border-b bg-slate-50/50">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <CardTitle className="text-sm font-bold text-slate-900 flex items-center gap-2">
-                <Database className="h-4 w-4 text-sky-600" />
-                Live Gemini API Request Logs
-              </CardTitle>
-              <CardDescription className="text-xs text-slate-500">
-                Detailed audit trail of model calls with token usage, latency, and status
-              </CardDescription>
-            </div>
-
-            {/* Filter controls */}
-            <div className="flex flex-wrap items-center gap-2">
-              {/* Feature filter */}
-              <select
-                value={featureFilter}
-                onChange={(e) => {
-                  setFeatureFilter(e.target.value);
-                  setPage(1);
-                }}
-                className="h-8 rounded-md border border-slate-200 bg-white px-2 text-xs text-slate-700 focus:outline-hidden focus:ring-1 focus:ring-sky-500"
-              >
-                <option value="ALL">All Features</option>
-                <option value="PUBLIC_CHATBOT">Public Chatbot</option>
-                <option value="CLINICAL_TRIAGE">Clinical Triage</option>
-                <option value="ADMIN_ASSISTANT">Admin Assistant</option>
-                <option value="AI_CONTENT_GEN">AI Copywriter</option>
-                <option value="OTHER">Other</option>
-              </select>
-
-              {/* Status filter */}
-              <select
-                value={statusFilter}
-                onChange={(e) => {
-                  setStatusFilter(e.target.value);
-                  setPage(1);
-                }}
-                className="h-8 rounded-md border border-slate-200 bg-white px-2 text-xs text-slate-700 focus:outline-hidden focus:ring-1 focus:ring-sky-500"
-              >
-                <option value="ALL">All Status</option>
-                <option value="SUCCESS">Success Only</option>
-                <option value="FAILED">Failed Only</option>
-              </select>
-
-              {/* Search box */}
-              <div className="relative">
-                <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-400" />
-                <Input
-                  type="text"
-                  placeholder="Search logs..."
-                  value={searchQuery}
-                  onChange={(e) => {
-                    setSearchQuery(e.target.value);
-                    setPage(1);
-                  }}
-                  className="h-8 pl-8 text-xs w-44 bg-white"
-                />
-              </div>
-            </div>
+          <div>
+            <CardTitle className="text-sm font-bold text-slate-900 flex items-center gap-2">
+              <Database className="h-4 w-4 text-sky-600" />
+              Live Gemini API Request Logs
+            </CardTitle>
+            <CardDescription className="text-xs text-slate-500">
+              Detailed audit trail of model calls with token usage, latency, and status
+            </CardDescription>
           </div>
         </CardHeader>
-        <CardContent className="p-0">
-          <div className="overflow-x-auto">
-            <Table>
-              <TableHeader className="bg-slate-50/80 text-[11px]">
-                <TableRow>
-                  <TableHead className="w-[140px]">Timestamp</TableHead>
-                  <TableHead>Feature</TableHead>
-                  <TableHead>Model</TableHead>
-                  <TableHead>Status</TableHead>
-                  <TableHead className="text-right">Latency</TableHead>
-                  <TableHead className="text-right">Tokens</TableHead>
-                  <TableHead>Tenant Entity</TableHead>
-                  <TableHead className="w-[60px] text-right">Details</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody className="text-xs">
-                {isLoadingLogs ? (
-                  <TableRow>
-                    <TableCell colSpan={8} className="text-center py-8 text-slate-400">
-                      <Loader2 className="h-5 w-5 animate-spin mx-auto mb-2 text-sky-600" />
-                      Loading live Gemini API logs...
-                    </TableCell>
-                  </TableRow>
-                ) : logsData && logsData.logs.length > 0 ? (
-                  logsData.logs.map((log) => {
-                    const featureMeta = getFeatureMeta(log.feature);
-                    return (
-                      <TableRow key={log._id} className="hover:bg-slate-50/60">
-                        {/* Timestamp */}
-                        <TableCell className="font-mono text-[11px] text-slate-500 whitespace-nowrap">
-                          {new Date(log.createdAt).toLocaleDateString()}{" "}
-                          {new Date(log.createdAt).toLocaleTimeString([], {
-                            hour: "2-digit",
-                            minute: "2-digit",
-                            second: "2-digit",
-                          })}
-                        </TableCell>
-
-                        {/* Feature */}
-                        <TableCell>
-                          <Badge variant="outline" className={`text-[10px] ${featureMeta.color}`}>
-                            {featureMeta.label}
-                          </Badge>
-                        </TableCell>
-
-                        {/* Model */}
-                        <TableCell className="font-mono text-[11px] text-slate-700 font-medium">
-                          {log.model}
-                        </TableCell>
-
-                        {/* Status */}
-                        <TableCell>
-                          {log.status === "SUCCESS" ? (
-                            <Badge
-                              variant="outline"
-                              className="bg-emerald-50 text-emerald-700 border-emerald-200 text-[10px] font-semibold"
-                            >
-                              200 OK
-                            </Badge>
-                          ) : (
-                            <Badge
-                              variant="outline"
-                              className="bg-rose-50 text-rose-700 border-rose-200 text-[10px] font-semibold"
-                            >
-                              {log.errorCode || `${log.statusCode} FAIL`}
-                            </Badge>
-                          )}
-                        </TableCell>
-
-                        {/* Latency */}
-                        <TableCell className="text-right font-mono text-[11px] text-slate-600 whitespace-nowrap">
-                          {log.latencyMs} ms
-                        </TableCell>
-
-                        {/* Tokens */}
-                        <TableCell className="text-right font-mono text-[11px] text-slate-600 whitespace-nowrap">
-                          {formatNum(log.totalTokens || 0)}
-                        </TableCell>
-
-                        {/* Tenant */}
-                        <TableCell className="text-[11px] text-slate-600">
-                          {log.organizationId ? (
-                            <span className="font-medium text-slate-800">
-                              {log.organizationId.name}
-                            </span>
-                          ) : log.doctorId ? (
-                            <span className="font-medium text-slate-800">
-                              {log.doctorId.doctorName}
-                            </span>
-                          ) : log.userId ? (
-                            <span className="text-slate-500">
-                              {log.userId.email}
-                            </span>
-                          ) : (
-                            <span className="text-slate-400 italic">Global / Public</span>
-                          )}
-                        </TableCell>
-
-                        {/* Action - Details */}
-                        <TableCell className="text-right">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => setSelectedLogForDetails(log)}
-                            className="h-7 px-2 text-[11px] text-slate-600 hover:text-sky-600"
-                          >
-                            Inspect
-                          </Button>
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })
-                ) : (
-                  <TableRow>
-                    <TableCell colSpan={8} className="text-center py-8 text-slate-400">
-                      No logs found matching current filters.
-                    </TableCell>
-                  </TableRow>
-                )}
-              </TableBody>
-            </Table>
-          </div>
-
-          {/* Pagination bar */}
-          {logsData && logsData.totalPages > 1 && (
-            <div className="flex items-center justify-between p-4 border-t border-slate-200 bg-slate-50/50 text-xs">
-              <span className="text-slate-500">
-                Showing page <strong>{logsData.page}</strong> of <strong>{logsData.totalPages}</strong> (
-                {formatNum(logsData.total)} total logs)
-              </span>
-              <div className="flex items-center gap-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={page <= 1}
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  className="h-7 px-2 text-xs bg-white"
+        <CardContent className="p-6">
+          <DataTable
+            columns={logColumns}
+            data={logsData?.logs || []}
+            searchPlaceholder="Search model, feature, tenant, status..."
+            pageSize={10}
+            exportFileName="gemini_api_logs"
+            emptyMessage={
+              isLoadingLogs
+                ? "Loading live Gemini API logs..."
+                : "No logs found matching current filters."
+            }
+            toolbarExtra={
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={featureFilter}
+                  onChange={(e) => setFeatureFilter(e.target.value)}
+                  aria-label="Filter by feature"
+                  className="h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-700 focus:outline-hidden focus:ring-1 focus:ring-sky-500"
                 >
-                  Previous
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={page >= logsData.totalPages}
-                  onClick={() => setPage((p) => p + 1)}
-                  className="h-7 px-2 text-xs bg-white"
+                  <option value="ALL">All Features</option>
+                  <option value="PUBLIC_CHATBOT">Public Chatbot</option>
+                  <option value="CLINICAL_TRIAGE">Clinical Triage</option>
+                  <option value="ADMIN_ASSISTANT">Admin Assistant</option>
+                  <option value="AI_CONTENT_GEN">AI Copywriter</option>
+                  <option value="OTHER">Other</option>
+                </select>
+                <select
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                  aria-label="Filter by status"
+                  className="h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-700 focus:outline-hidden focus:ring-1 focus:ring-sky-500"
                 >
-                  Next
-                </Button>
+                  <option value="ALL">All Status</option>
+                  <option value="SUCCESS">Success Only</option>
+                  <option value="FAILED">Failed Only</option>
+                </select>
               </div>
-            </div>
-          )}
+            }
+          />
         </CardContent>
       </Card>
 

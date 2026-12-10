@@ -3,7 +3,6 @@
 import * as React from "react";
 import {
   MessageSquare,
-  Search,
   Trash2,
   User,
   Phone,
@@ -16,16 +15,8 @@ import {
 } from "lucide-react";
 import { Card, CardHeader, CardTitle, CardContent, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
-import {
-  Table,
-  TableHeader,
-  TableRow,
-  TableHead,
-  TableBody,
-  TableCell,
-} from "@/components/ui/table";
+import { DataTable, ColumnDef } from "@/components/ui/data-table";
 import {
   Dialog,
   DialogContent,
@@ -81,6 +72,7 @@ interface AIChatHistoryViewProps {
   portalType: "ONLY_DOCTOR" | "HOSPITAL_DOCTOR" | "HOSPITAL";
   doctorList?: Array<{ id: string; name: string; specialization?: string }>;
   currentDoctorId?: string;
+  organizationId?: string;
 }
 
 function formatDate(dateStr: string): string {
@@ -103,14 +95,12 @@ export function AIChatHistoryView({
   portalType,
   doctorList = [],
   currentDoctorId,
+  organizationId,
 }: AIChatHistoryViewProps) {
   const [conversations, setConversations] = React.useState<AIChatSessionSummary[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
-  const [search, setSearch] = React.useState("");
   const [selectedDoctorId, setSelectedDoctorId] = React.useState<string>(currentDoctorId || "");
-  const [page, setPage] = React.useState(1);
-  const [totalPages, setTotalPages] = React.useState(1);
   const [totalCount, setTotalCount] = React.useState(0);
 
   // Transcript view modal state
@@ -129,15 +119,20 @@ export function AIChatHistoryView({
     setErrorMessage(null);
     try {
       const params: Record<string, string | number> = {
-        page,
-        limit: 15,
+        page: 1,
+        limit: 100,
         conversationType: "PUBLIC",
       };
-      if (search.trim()) {
-        params.search = search.trim();
-      }
-      if (portalType === "HOSPITAL" && selectedDoctorId) {
-        params.doctorId = selectedDoctorId;
+      if (portalType === "HOSPITAL") {
+        if (organizationId) {
+          params.organizationId = organizationId;
+        }
+        if (selectedDoctorId) {
+          params.doctorId = selectedDoctorId;
+        }
+      } else if (currentDoctorId) {
+        params.doctorId = currentDoctorId;
+        params.portalType = portalType;
       }
 
       const res = await apiClient.get<{
@@ -151,7 +146,6 @@ export function AIChatHistoryView({
       if (res.data) {
         setConversations(res.data.conversations || []);
         setTotalCount(res.data.pagination.total || 0);
-        setTotalPages(res.data.pagination.totalPages || 1);
       }
     } catch (err: unknown) {
       const msg =
@@ -164,7 +158,7 @@ export function AIChatHistoryView({
     } finally {
       setLoading(false);
     }
-  }, [page, search, selectedDoctorId, portalType]);
+  }, [selectedDoctorId, portalType, currentDoctorId, organizationId]);
 
   React.useEffect(() => {
     fetchConversations();
@@ -227,6 +221,131 @@ export function AIChatHistoryView({
     }
   };
 
+  const columns = React.useMemo<ColumnDef<AIChatSessionSummary>[]>(() => {
+    const baseCols: ColumnDef<AIChatSessionSummary>[] = [
+      {
+        key: "createdAt",
+        header: "Date & Time",
+        cell: (item) => (
+          <span className="font-mono text-[11px] text-slate-500 whitespace-nowrap">
+            {formatDate(item.createdAt)}
+          </span>
+        ),
+      },
+      {
+        key: "patientName",
+        header: "Patient / Visitor",
+        accessorFn: (item) => item.patientName || "Anonymous Visitor",
+        cell: (item) => (
+          <span className="font-medium text-slate-800 text-xs">
+            {item.patientName || "Anonymous Visitor"}
+          </span>
+        ),
+      },
+      {
+        key: "patientPhone",
+        header: "Contact Phone",
+        accessorFn: (item) => item.patientPhone || "",
+        cell: (item) => (
+          <span className="text-slate-600 font-mono text-[11px]">
+            {item.patientPhone || "-"}
+          </span>
+        ),
+      },
+      {
+        key: "problem",
+        header: "Reason / Symptoms",
+        accessorFn: (item) => item.problem || "",
+        cell: (item) => (
+          <span className="max-w-xs truncate block text-slate-700 text-xs" title={item.problem || ""}>
+            {item.problem || "-"}
+          </span>
+        ),
+      },
+    ];
+
+    if (portalType === "HOSPITAL") {
+      baseCols.push({
+        key: "doctorName",
+        header: "Doctor",
+        accessorFn: (item) => item.doctorName || "",
+        cell: (item) => (
+          <span className="text-slate-700 text-xs whitespace-nowrap">
+            {item.doctorName || "-"}
+          </span>
+        ),
+      });
+    }
+
+    baseCols.push(
+      {
+        key: "messageCount",
+        header: "Messages",
+        cell: (item) => (
+          <Badge variant="outline" className="text-[10px] bg-slate-100 text-slate-700">
+            {item.messageCount} turns
+          </Badge>
+        ),
+      },
+      {
+        key: "bookingStatus",
+        header: "Booking Status",
+        cell: (item) => {
+          if (item.bookingStatus === "BOOKED") {
+            return (
+              <Badge className="bg-blue-100 text-blue-800 border-blue-200 text-[10px]">
+                Booked ({item.appointmentDate})
+              </Badge>
+            );
+          }
+          if (item.bookingStatus === "AWAITING_CONFIRMATION") {
+            return (
+              <Badge className="bg-amber-100 text-amber-800 border-amber-200 text-[10px]">
+                Draft Pending
+              </Badge>
+            );
+          }
+          return (
+            <Badge variant="outline" className="text-slate-500 text-[10px]">
+              Inquiry
+            </Badge>
+          );
+        },
+      },
+      {
+        key: "actions",
+        header: "Actions",
+        sortable: false,
+        headerClassName: "text-right",
+        cell: (item) => (
+          <div className="flex items-center justify-end gap-1 whitespace-nowrap">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => handleOpenTranscript(item)}
+              className="h-8 px-2.5 text-xs text-[#1560aa] hover:bg-blue-50"
+              title="View complete transcript"
+            >
+              <Eye className="h-3.5 w-3.5 mr-1" />
+              <span>View</span>
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => handlePromptDelete(item)}
+              className="h-8 px-2 text-xs text-red-600 hover:text-red-700 hover:bg-red-50"
+              title="Permanently delete from database"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        ),
+      }
+    );
+
+    return baseCols;
+  }, [portalType]);
+
   return (
     <div className="space-y-6">
       {/* Action banner */}
@@ -281,174 +400,40 @@ export function AIChatHistoryView({
           </div>
         </CardHeader>
 
-        {/* Filters & Search Bar */}
-        <div className="p-4 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3">
-          <div className="relative w-full sm:w-80">
-            <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-            <Input
-              type="text"
-              placeholder="Search by patient name, phone, problem..."
-              value={search}
-              onChange={(e) => {
-                setSearch(e.target.value);
-                setPage(1);
-              }}
-              className="pl-9 text-xs h-9 bg-white border-slate-200"
-            />
-          </div>
-
-          {/* Doctor Selector for Hospital Admin */}
-          {portalType === "HOSPITAL" && doctorList.length > 0 && (
-            <div className="flex items-center gap-2 w-full sm:w-auto">
-              <Stethoscope className="h-4 w-4 text-slate-400 shrink-0" />
-              <select
-                value={selectedDoctorId}
-                onChange={(e) => {
-                  setSelectedDoctorId(e.target.value);
-                  setPage(1);
-                }}
-                className="text-xs bg-white border border-slate-200 rounded-md px-3 py-1.5 h-9 text-slate-800 focus:outline-none focus:ring-1 focus:ring-[#1a76d1]"
-              >
-                <option value="">All Hospital Doctors</option>
-                {doctorList.map((doc) => (
-                  <option key={doc.id} value={doc.id}>
-                    Dr. {doc.name} {doc.specialization ? `(${doc.specialization})` : ""}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-        </div>
-
         {/* Table Content */}
-        <CardContent className="p-0">
-          {loading && conversations.length === 0 ? (
-            <div className="py-16 text-center text-xs text-slate-500">
-              <RefreshCw className="h-6 w-6 text-[#1a76d1] animate-spin mx-auto mb-2" />
-              Loading AI chat history...
-            </div>
-          ) : conversations.length === 0 ? (
-            <div className="py-16 text-center text-xs text-slate-400">
-              <MessageSquare className="h-8 w-8 text-slate-300 mx-auto mb-2" />
-              <p className="font-medium text-slate-600 text-sm">No chat conversations recorded</p>
-              <p className="mt-1">When website visitors chat with your AI assistant, their sessions will appear here.</p>
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <Table>
-                <TableHeader>
-                  <TableRow className="bg-slate-50 text-[11px] font-semibold text-slate-600">
-                    <TableHead className="w-40">Date & Time</TableHead>
-                    <TableHead>Patient / Visitor</TableHead>
-                    <TableHead>Contact Phone</TableHead>
-                    <TableHead>Reason / Symptoms</TableHead>
-                    {portalType === "HOSPITAL" && <TableHead>Doctor</TableHead>}
-                    <TableHead className="text-center">Messages</TableHead>
-                    <TableHead>Booking Status</TableHead>
-                    <TableHead className="text-right">Actions</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {conversations.map((item) => {
-                    const isBooked = item.bookingStatus === "BOOKED";
-                    return (
-                      <TableRow key={item.id} className="text-xs hover:bg-slate-50/80 transition-colors">
-                        <TableCell className="font-mono text-[11px] text-slate-500 whitespace-nowrap">
-                          {formatDate(item.createdAt)}
-                        </TableCell>
-                        <TableCell className="font-medium text-slate-800">
-                          {item.patientName || "Anonymous Visitor"}
-                        </TableCell>
-                        <TableCell className="text-slate-600 font-mono text-[11px]">
-                          {item.patientPhone || "-"}
-                        </TableCell>
-                        <TableCell className="max-w-xs truncate text-slate-700" title={item.problem || ""}>
-                          {item.problem || "-"}
-                        </TableCell>
-                        {portalType === "HOSPITAL" && (
-                          <TableCell className="text-slate-700 whitespace-nowrap">
-                            {item.doctorName || "-"}
-                          </TableCell>
-                        )}
-                        <TableCell className="text-center">
-                          <Badge variant="outline" className="text-[10px] bg-slate-100 text-slate-700">
-                            {item.messageCount} turns
-                          </Badge>
-                        </TableCell>
-                        <TableCell>
-                          {isBooked ? (
-                            <Badge className="bg-blue-100 text-blue-800 border-blue-200 text-[10px]">
-                              Booked ({item.appointmentDate})
-                            </Badge>
-                          ) : item.bookingStatus === "AWAITING_CONFIRMATION" ? (
-                            <Badge className="bg-amber-100 text-amber-800 border-amber-200 text-[10px]">
-                              Draft Pending
-                            </Badge>
-                          ) : (
-                            <Badge variant="outline" className="text-slate-500 text-[10px]">
-                              Inquiry
-                            </Badge>
-                          )}
-                        </TableCell>
-                        <TableCell className="text-right whitespace-nowrap">
-                          <div className="flex items-center justify-end gap-1">
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => handleOpenTranscript(item)}
-                              className="h-8 px-2.5 text-xs text-[#1560aa] hover:bg-blue-50"
-                              title="View complete transcript"
-                            >
-                              <Eye className="h-3.5 w-3.5 mr-1" />
-                              <span>View</span>
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => handlePromptDelete(item)}
-                              className="h-8 px-2 text-xs text-red-600 hover:text-red-700 hover:bg-red-50"
-                              title="Permanently delete from database"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </Button>
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-                </TableBody>
-              </Table>
-            </div>
-          )}
-
-          {/* Pagination Controls */}
-          {totalPages > 1 && (
-            <div className="p-4 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
-              <span>
-                Page {page} of {totalPages} ({totalCount} total)
-              </span>
-              <div className="flex items-center gap-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  disabled={page <= 1}
-                  className="h-8 text-xs"
-                >
-                  Previous
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                  disabled={page >= totalPages}
-                  className="h-8 text-xs"
-                >
-                  Next
-                </Button>
-              </div>
-            </div>
-          )}
+        <CardContent className="p-6">
+          <DataTable
+            columns={columns}
+            data={conversations}
+            searchPlaceholder="Search by patient name, phone, problem..."
+            pageSize={10}
+            exportFileName="ai_patient_chats"
+            emptyMessage={
+              loading
+                ? "Loading AI chat history..."
+                : "No chat conversations recorded yet."
+            }
+            toolbarExtra={
+              portalType === "HOSPITAL" && doctorList.length > 0 ? (
+                <div className="flex items-center gap-2">
+                  <Stethoscope className="h-4 w-4 text-slate-400 shrink-0" />
+                  <select
+                    value={selectedDoctorId}
+                    onChange={(e) => setSelectedDoctorId(e.target.value)}
+                    aria-label="Filter chats by doctor"
+                    className="text-xs bg-white border border-slate-200 rounded-lg px-2.5 h-9 text-slate-700 focus:outline-none focus:ring-1 focus:ring-[#1a76d1]"
+                  >
+                    <option value="">All Hospital Doctors</option>
+                    {doctorList.map((doc) => (
+                      <option key={doc.id} value={doc.id}>
+                        Dr. {doc.name} {doc.specialization ? `(${doc.specialization})` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : undefined
+            }
+          />
         </CardContent>
       </Card>
 

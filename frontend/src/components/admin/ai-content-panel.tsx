@@ -2,25 +2,23 @@
 
 import * as React from "react";
 import {
-  Globe,
   Save,
   Plus,
   Trash2,
   CheckCircle2,
   RotateCcw,
   Loader2,
-  Check,
   Sparkles,
   Lock,
   ArrowUp,
   ArrowDown,
-  ChevronDown,
-  ChevronRight,
   Eye,
   EyeOff,
   Image as ImageIcon,
   MessageSquareQuote,
-  Layers,
+  ArrowLeft,
+  ArrowRight,
+  Search,
 } from "lucide-react";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -242,13 +240,16 @@ export interface AIContentRecord {
 interface AIContentPanelProps {
   targetType: "ONLY_DOCTOR" | "HOSPITAL" | "HOSPITAL_DOCTOR";
   targetId: string;
+  publicSlug?: string;
   onPublished?: () => void;
   practiceName?: string;
   galleryPhotos?: MediaAsset[];
   onGalleryChange?: (assets: MediaAsset[]) => void;
+  onSaveGallery?: (assets: MediaAsset[]) => Promise<void>;
   isGalleryInherited?: boolean;
   inheritedHospitalName?: string;
   doctorIdForReviews?: string;
+  organizationIdForReviews?: string;
   hasDoctorsSection?: boolean;
 }
 
@@ -260,32 +261,52 @@ interface SectionMetaInfo {
   anchor: string;
 }
 
+type EditorSectionId = "home" | "about" | ReorderableSectionId | "footer" | "seo";
+
 export function AIContentPanel({
   targetType,
   targetId,
+  publicSlug,
   onPublished,
   practiceName,
   galleryPhotos = [],
   onGalleryChange,
+  onSaveGallery,
   isGalleryInherited = false,
   inheritedHospitalName,
   doctorIdForReviews,
+  organizationIdForReviews,
   hasDoctorsSection = true,
 }: AIContentPanelProps) {
   const isHospitalTarget = targetType === "HOSPITAL";
   const [content, setContent] = React.useState<AIContentPayload>({});
   const [initialContent, setInitialContent] = React.useState<AIContentPayload>({});
+  const [draftGalleryPhotos, setDraftGalleryPhotos] = React.useState<MediaAsset[]>(galleryPhotos);
+  const [savedGallerySnapshot, setSavedGallerySnapshot] = React.useState<MediaAsset[]>(galleryPhotos);
   const [version, setVersion] = React.useState<number>(1);
   const [isLoading, setIsLoading] = React.useState(true);
   const [isSaving, setIsSaving] = React.useState(false);
-  const [isDirty, setIsDirty] = React.useState(false);
+  const [isContentDirty, setIsContentDirty] = React.useState(false);
+
+  React.useEffect(() => {
+    setDraftGalleryPhotos(galleryPhotos);
+    setSavedGallerySnapshot(galleryPhotos);
+  }, [galleryPhotos]);
+
+  const isGalleryDirty = React.useMemo(
+    () => !isGalleryInherited && JSON.stringify(draftGalleryPhotos) !== JSON.stringify(savedGallerySnapshot),
+    [isGalleryInherited, draftGalleryPhotos, savedGallerySnapshot]
+  );
+
+  const isDirty = isContentDirty || isGalleryDirty;
+  const setIsDirty = setIsContentDirty;
   const [aiRegenEnabled, setAiRegenEnabled] = React.useState(false);
   const [regenRemainingToday, setRegenRemainingToday] = React.useState<number>(5);
   const [regenDailyLimit, setRegenDailyLimit] = React.useState<number>(5);
   const [regeneratingSection, setRegeneratingSection] = React.useState<string | null>(null);
   const [hospitalSpecialties, setHospitalSpecialties] = React.useState<string[]>([]);
-  const [collapsedMap, setCollapsedMap] = React.useState<Record<string, boolean>>({});
-  const sectionRefs = React.useRef<Record<string, HTMLDivElement | null>>({});
+  const [activeSection, setActiveSection] = React.useState<EditorSectionId>("home");
+  const editorPanelRef = React.useRef<HTMLDivElement | null>(null);
 
   // Fetch record on mount
   const fetchRecord = React.useCallback(async () => {
@@ -320,7 +341,7 @@ export function AIContentPanel({
         setContent(liveData);
         setInitialContent(liveData);
         setVersion(res.data.version || 1);
-        setIsDirty(false);
+        setIsContentDirty(false);
       }
       if (res?.aiRegenerateConfig) {
         setAiRegenEnabled(Boolean(res.aiRegenerateConfig.enabled));
@@ -367,7 +388,6 @@ export function AIContentPanel({
         hiddenSections: nextHidden,
       };
     });
-    setCollapsedMap((prev) => ({ ...prev, [id]: !visible }));
     setIsDirty(true);
   };
 
@@ -391,15 +411,13 @@ export function AIContentPanel({
     setIsDirty(true);
   };
 
-  const scrollToSectionCard = (id: string) => {
-    setCollapsedMap((prev) => ({ ...prev, [id]: false }));
-    setTimeout(() => {
-      sectionRefs.current[id]?.scrollIntoView({ behavior: "smooth", block: "start" });
-    }, 40);
-  };
-
-  const toggleCollapse = (id: string) => {
-    setCollapsedMap((prev) => ({ ...prev, [id]: !prev[id] }));
+  const scrollToSectionCard = (id: EditorSectionId, shouldScrollOnMobile = false) => {
+    setActiveSection(id);
+    if (shouldScrollOnMobile && typeof window !== "undefined" && window.innerWidth < 1024) {
+      setTimeout(() => {
+        editorPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 40);
+    }
   };
 
   // Compute exact alternating Gradient / Simple background parity on live website
@@ -411,7 +429,7 @@ export function AIContentPanel({
       const isToggledOff = hiddenSet.has(id);
       const isRenderedDataMissing =
         (id === "doctors" && !hasDoctorsSection) ||
-        (id === "facility" && galleryPhotos.length === 0) ||
+        (id === "facility" && draftGalleryPhotos.length === 0) ||
         (id === "custom" && !content.customSection?.enabled);
 
       if (isToggledOff || isRenderedDataMissing) {
@@ -423,7 +441,7 @@ export function AIContentPanel({
       }
     }
     return map;
-  }, [sectionOrder, hiddenSet, hasDoctorsSection, galleryPhotos.length, content.customSection?.enabled]);
+  }, [sectionOrder, hiddenSet, hasDoctorsSection, draftGalleryPhotos.length, content.customSection?.enabled]);
 
   // Regenerate a single AI-generated section
   const handleRegenerateSection = async (section: string, label: string) => {
@@ -558,6 +576,7 @@ export function AIContentPanel({
   // Discard changes
   const handleDiscard = () => {
     setContent(initialContent);
+    setDraftGalleryPhotos(savedGallerySnapshot);
     setIsDirty(false);
     toast.info("Unsaved modifications reverted to currently live content.");
   };
@@ -611,6 +630,15 @@ export function AIContentPanel({
         content: payloadToSave,
       });
 
+      if (isGalleryDirty) {
+        if (onSaveGallery) {
+          await onSaveGallery(draftGalleryPhotos);
+        } else {
+          onGalleryChange?.(draftGalleryPhotos);
+        }
+        setSavedGallerySnapshot(draftGalleryPhotos);
+      }
+
       if (res?.data) {
         const liveData = populateDefaults(
           res.data.publishedContent || payloadToSave,
@@ -621,7 +649,11 @@ export function AIContentPanel({
         setInitialContent(liveData);
         setVersion(res.data.version || version + 1);
         setIsDirty(false);
-        toast.success("Live website content, section visibility & ordering updated!");
+        toast.success("Live website content, gallery, visibility & ordering updated!");
+        onPublished?.();
+      } else if (isGalleryDirty) {
+        setIsDirty(false);
+        toast.success("Live website gallery updated!");
         onPublished?.();
       }
     } catch (err: unknown) {
@@ -717,7 +749,7 @@ export function AIContentPanel({
     custom: {
       id: "custom",
       shortLabel: content.customSection?.navLabel?.trim() || "Custom Section",
-      cardTitle: "Custom Doctor Section (Text / Cards)",
+      cardTitle: "Custom Website Section (Text / Cards)",
       cardDesc: "Optional text-only custom section with Cards, Paragraph, or Key Points layout.",
       anchor: "#custom-section",
     },
@@ -1004,7 +1036,7 @@ export function AIContentPanel({
                 <div className="flex items-center gap-2">
                   <ImageIcon className="h-4 w-4 text-[#1a76d1]" />
                   <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                    {isHospitalTarget ? "Hospital Facility & Campus Gallery" : "Clinic Photo Gallery"} ({galleryPhotos.length}/6)
+                    {isHospitalTarget ? "Hospital Facility & Campus Gallery" : "Clinic Photo Gallery"} ({draftGalleryPhotos.length}/6)
                   </span>
                 </div>
                 {isGalleryInherited && (
@@ -1014,20 +1046,20 @@ export function AIContentPanel({
                 )}
               </div>
 
-              {galleryPhotos.length === 0 && !isGalleryInherited && (
+              {draftGalleryPhotos.length === 0 && !isGalleryInherited && (
                 <div className="p-3 rounded-lg bg-amber-50/70 border border-amber-200 text-[11px] text-amber-800 font-medium">
                   Upload at least 1 clinic/facility photo below so this Gallery section renders on your public website.
                 </div>
               )}
 
               {isGalleryInherited ? (
-                galleryPhotos.length > 0 ? (
+                draftGalleryPhotos.length > 0 ? (
                   <div className="space-y-2">
                     <p className="text-[11px] text-slate-500">
                       Affiliated doctors automatically display their parent hospital&apos;s campus gallery. Use the toggle switch above to show or hide this section on your personal doctor page.
                     </p>
                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                      {galleryPhotos.map((img, i) => (
+                      {draftGalleryPhotos.map((img, i) => (
                         <div key={img.publicId || img.url || i} className="aspect-[4/3] rounded-xl overflow-hidden border border-slate-200 bg-slate-50">
                           {/* eslint-disable-next-line @next/next/no-img-element */}
                           <img src={img.url} alt={`Facility photo ${i + 1}`} className="w-full h-full object-cover" />
@@ -1041,14 +1073,21 @@ export function AIContentPanel({
                   </div>
                 )
               ) : (
-                <GalleryUploader
-                  label={isHospitalTarget ? "Hospital Facility & Campus Photos" : "Clinic Facility & Campus Photos"}
-                  value={galleryPhotos}
-                  onChange={(assets) => {
-                    onGalleryChange?.(assets);
-                  }}
-                  maxFiles={6}
-                />
+                <div className="space-y-2">
+                  <GalleryUploader
+                    label={isHospitalTarget ? "Hospital Facility & Campus Photos" : "Clinic Facility & Campus Photos"}
+                    value={draftGalleryPhotos}
+                    onChange={(assets) => {
+                      setDraftGalleryPhotos(assets);
+                    }}
+                    maxFiles={6}
+                  />
+                  {isGalleryDirty && (
+                    <p className="text-[11px] text-amber-600 font-medium">
+                      Gallery changes are staged locally. Click &ldquo;Save Changes to Live Website&rdquo; to publish.
+                    </p>
+                  )}
+                </div>
               )}
             </div>
           </div>
@@ -1109,6 +1148,7 @@ export function AIContentPanel({
                 portalType={targetType}
                 practiceName={practiceName}
                 doctorId={doctorIdForReviews}
+                organizationId={organizationIdForReviews}
               />
             </div>
           </div>
@@ -1310,683 +1350,324 @@ export function AIContentPanel({
     }
   };
 
-  return (
-    <div className="space-y-6">
-      {/* TOP STICKY HEADER & SAVE BANNER */}
-      <Card className="border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden bg-white dark:bg-slate-900 sticky top-2 z-20">
-        <div className="h-1.5 bg-gradient-to-r from-[#1a76d1] via-[#1560aa] to-[#1a76d1]" />
-        <CardHeader className="pb-3 pt-4 px-4 sm:px-6">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
-              <div className="flex items-center gap-2 mb-1 flex-wrap">
-                <Globe className="w-5 h-5 text-[#1a76d1]" />
-                <CardTitle className="text-base font-semibold text-slate-900 dark:text-white">
-                  Live Website Content, Order &amp; Visibility
-                </CardTitle>
-                <span className="text-[11px] px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono">
-                  v{version}
-                </span>
-              </div>
-              <CardDescription className="text-xs text-muted-foreground">
-                Edit sections in exact top-to-bottom website order, toggle sections ON/OFF, or reorder middle sections.
-              </CardDescription>
+  const isReorderableSection = (id: EditorSectionId): id is ReorderableSectionId =>
+    id !== "home" && id !== "about" && id !== "footer" && id !== "seo";
+
+  const orderedEditorSections: EditorSectionId[] = [
+    "home",
+    "about",
+    ...sectionOrder,
+    "footer",
+    "seo",
+  ];
+
+  const getSectionDisplayMeta = (id: EditorSectionId) => {
+    if (id === "home") {
+      return {
+        stepLabel: "1",
+        shortLabel: "Hero & Banner",
+        title: "Hero / Home Banner",
+        desc: "First impression viewed by patients: top badge, headline tagline, summary, and hero CTA buttons.",
+        anchor: "#home",
+        locked: true,
+        fixedParity: "GRADIENT" as const,
+      };
+    }
+    if (id === "about") {
+      return {
+        stepLabel: "2",
+        shortLabel: "About & Profile",
+        title: "About & Clinical Profile",
+        desc: "Practice narrative, clinical background, facility info card heading, and CTA button.",
+        anchor: "#about",
+        locked: true,
+        fixedParity: "SIMPLE" as const,
+      };
+    }
+    if (id === "footer") {
+      return {
+        stepLabel: String(sectionOrder.length + 3),
+        shortLabel: "Footer",
+        title: "Footer & Contact Strip",
+        desc: "Bottom practice overview, hours box labels, walk-in policy note, and copyright line.",
+        anchor: "#contact",
+        locked: true,
+        fixedParity: "DARK" as const,
+      };
+    }
+    if (id === "seo") {
+      return {
+        stepLabel: "SEO",
+        shortLabel: "Google SEO",
+        title: "Google Search (SEO) & Browser Snippet",
+        desc: "Search title, meta description, and live snippet preview shown on Google & link shares.",
+        anchor: "Meta",
+        locked: false,
+        fixedParity: null,
+      };
+    }
+
+    const idx = sectionOrder.indexOf(id);
+    const meta = sectionMetaMap[id];
+    return {
+      stepLabel: String(idx >= 0 ? idx + 3 : 3),
+      shortLabel: meta.shortLabel,
+      title: meta.cardTitle,
+      desc: meta.cardDesc,
+      anchor: meta.anchor,
+      locked: false,
+      fixedParity: null,
+    };
+  };
+
+  const activeIndex = orderedEditorSections.indexOf(activeSection);
+  const prevSectionId = activeIndex > 0 ? orderedEditorSections[activeIndex - 1] : null;
+  const nextSectionId =
+    activeIndex >= 0 && activeIndex < orderedEditorSections.length - 1
+      ? orderedEditorSections[activeIndex + 1]
+      : null;
+
+  const activeMeta = getSectionDisplayMeta(activeSection);
+  const activeIsMiddle = isReorderableSection(activeSection);
+  const activeMiddleIdx = activeIsMiddle ? sectionOrder.indexOf(activeSection) : -1;
+  const activeIsHidden = activeIsMiddle ? hiddenSet.has(activeSection) : false;
+  const activeParity = activeIsMiddle ? liveBgParityMap[activeSection] : undefined;
+
+  const renderActiveSectionBody = () => {
+    if (activeSection === "home") {
+      return (
+        <div className="space-y-5">
+          <div className="space-y-1.5">
+            <Label className="text-xs font-medium text-slate-700">
+              Top Small Badge Text
+            </Label>
+            <Input
+              value={typeof content.heroBadge === "string" ? content.heroBadge : ""}
+              onChange={(e) => updateField("heroBadge", e.target.value)}
+              placeholder="e.g. Trusted Healthcare"
+              className="text-xs h-9 max-w-md"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <Label className="text-xs font-medium text-slate-700">
+                Hero Main Headline / Tagline
+              </Label>
+              {renderRegenButton("tagline", "Hero Tagline")}
             </div>
-
-            <div className="flex items-center gap-2 flex-wrap shrink-0">
-              {isDirty ? (
-                <Badge variant="outline" className="text-xs bg-amber-500/10 text-amber-600 border-amber-500/30 font-medium">
-                  Unsaved Changes
-                </Badge>
-              ) : (
-                <Badge variant="outline" className="text-xs bg-blue-50 text-[#1560aa] border-blue-200 font-medium flex items-center gap-1">
-                  <Check className="w-3 h-3" />
-                  Published Live
-                </Badge>
-              )}
-
-              {aiRegenEnabled && (
-                <Badge
-                  variant="outline"
-                  className="text-[11px] bg-violet-50 text-violet-700 border-violet-200 px-2.5 py-1 gap-1"
-                >
-                  <Sparkles className="w-3 h-3" />
-                  AI Regen: {regenRemainingToday}/{regenDailyLimit}
-                </Badge>
-              )}
-
-              {isDirty && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={handleDiscard}
-                  disabled={isSaving}
-                  className="text-xs h-8 gap-1.5"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  Discard
-                </Button>
-              )}
-
-              <Button
-                type="button"
-                onClick={handleSave}
-                disabled={isSaving || !isDirty}
-                size="sm"
-                className="text-xs font-medium h-8 bg-[#1a76d1] hover:bg-[#1560aa] text-white gap-1.5 shadow-sm"
-              >
-                {isSaving ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    Saving...
-                  </>
-                ) : (
-                  <>
-                    <Save className="w-3.5 h-3.5" />
-                    Save Changes to Live Website
-                  </>
-                )}
-              </Button>
+            <Input
+              maxLength={150}
+              value={typeof content.tagline === "string" ? content.tagline : ""}
+              onChange={(e) => updateField("tagline", e.target.value)}
+              placeholder="e.g. Personalized Medical Care You Can Trust"
+              className="text-sm font-medium h-10"
+            />
+            <div className="flex justify-end text-[10px] text-muted-foreground">
+              <span>{(content.tagline || "").length}/150 chars</span>
             </div>
           </div>
-        </CardHeader>
-      </Card>
 
-      {/* WEBSITE FLOW & ORDER MAP */}
-      <Card className="bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 shadow-xs">
-        <CardHeader className="py-3 px-4 sm:px-5 border-b border-slate-100 dark:border-slate-800">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Layers className="h-4 w-4 text-[#1a76d1]" />
-              <CardTitle className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
-                Page Section Sequence &amp; Alternating Backgrounds
-              </CardTitle>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <Label className="text-xs font-medium text-slate-700">
+                {introLabel} (Hero Subtitle)
+              </Label>
+              {renderRegenButton(introKey, "Hero Subtitle")}
             </div>
-            <span className="text-[11px] text-slate-500">
-              Header, Home, About &amp; Footer are locked • Live backgrounds alternate strictly Gradient / Simple
-            </span>
-          </div>
-        </CardHeader>
-        <CardContent className="p-4 sm:p-5 space-y-2.5">
-          {/* Top Locked Items */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={() => scrollToSectionCard("home")}
-              className="flex items-center justify-between px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/70 text-left hover:border-blue-300 transition-colors cursor-pointer"
-            >
-              <div className="flex items-center gap-2">
-                <span className="w-5 h-5 rounded-full bg-blue-100 text-[#1560aa] text-[10px] font-bold flex items-center justify-center">
-                  1
-                </span>
-                <span className="text-xs font-semibold text-slate-800">Header &amp; Hero (#home)</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Badge variant="outline" className="text-[10px] bg-blue-50 text-[#1560aa] border-blue-200">
-                  Gradient BG
-                </Badge>
-                <Lock className="h-3.5 w-3.5 text-slate-400" />
-              </div>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => scrollToSectionCard("about")}
-              className="flex items-center justify-between px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/70 text-left hover:border-blue-300 transition-colors cursor-pointer"
-            >
-              <div className="flex items-center gap-2">
-                <span className="w-5 h-5 rounded-full bg-blue-100 text-[#1560aa] text-[10px] font-bold flex items-center justify-center">
-                  2
-                </span>
-                <span className="text-xs font-semibold text-slate-800">About &amp; Profile (#about)</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Badge variant="outline" className="text-[10px] bg-white text-slate-600 border-slate-200">
-                  Simple BG
-                </Badge>
-                <Lock className="h-3.5 w-3.5 text-slate-400" />
-              </div>
-            </button>
-          </div>
-
-          {/* Ordered Reorderable Pills */}
-          <div className="flex flex-wrap items-center gap-2 pt-1">
-            {sectionOrder.map((secId, idx) => {
-              const meta = sectionMetaMap[secId];
-              const isHidden = hiddenSet.has(secId);
-              const parity = liveBgParityMap[secId];
-              return (
-                <button
-                  key={secId}
-                  type="button"
-                  onClick={() => scrollToSectionCard(secId)}
-                  className={cn(
-                    "inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-all cursor-pointer",
-                    isHidden || parity === "SKIPPED"
-                      ? "bg-slate-50 border-slate-200 text-slate-400"
-                      : "bg-white border-slate-200 text-slate-800 hover:border-[#1a76d1]"
-                  )}
-                >
-                  <span className="text-[10px] font-mono text-slate-400">#{idx + 3}</span>
-                  <span className={cn(isHidden && "line-through")}>{meta.shortLabel}</span>
-                  {isHidden ? (
-                    <EyeOff className="h-3 w-3 text-amber-500" />
-                  ) : parity === "GRADIENT" ? (
-                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-blue-50 text-[#1560aa]">
-                      Gradient
-                    </span>
-                  ) : parity === "SIMPLE" ? (
-                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
-                      Simple
-                    </span>
-                  ) : (
-                    <span className="text-[9px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-400">
-                      Inactive
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-
-            <button
-              type="button"
-              onClick={() => scrollToSectionCard("footer")}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-800 text-white text-xs font-medium cursor-pointer"
-            >
-              <Lock className="h-3 w-3 text-slate-300" />
-              <span>Footer (#contact)</span>
-            </button>
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* SECTION 1 (LOCKED): HERO BANNER */}
-      <Card
-        ref={(el) => { sectionRefs.current.home = el; }}
-        className="bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 shadow-sm scroll-mt-24"
-      >
-        <CardHeader className="py-3 px-4 sm:px-5 bg-slate-50 dark:bg-slate-800/40 border-b border-slate-100 dark:border-slate-800 flex flex-row items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={() => toggleCollapse("home")}
-            className="flex items-center gap-2.5 text-left min-w-0 cursor-pointer"
-          >
-            {collapsedMap.home ? (
-              <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
-            ) : (
-              <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" />
-            )}
-            <span className="w-6 h-6 rounded-full bg-blue-100 text-[#1560aa] text-xs font-bold flex items-center justify-center shrink-0">
-              1
-            </span>
-            <div className="min-w-0">
-              <CardTitle className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                Hero / Home Section (#home)
-              </CardTitle>
-              <CardDescription className="text-[11px] text-muted-foreground truncate">
-                First screen viewed by patients: badge, main tagline, intro summary, and action buttons.
-              </CardDescription>
+            <textarea
+              maxLength={350}
+              rows={3}
+              value={typeof content[introKey] === "string" ? (content[introKey] as string) : ""}
+              onChange={(e) => updateField(introKey, e.target.value)}
+              placeholder="Concise clinical summary introducing your practice..."
+              className="w-full text-xs rounded-lg border border-slate-200 bg-white p-3 leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#1a76d1]/20 focus:border-[#1a76d1]"
+            />
+            <div className="flex justify-end text-[10px] text-muted-foreground">
+              <span>{((content[introKey] as string) || "").length}/350 chars</span>
             </div>
-          </button>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <Badge variant="outline" className="hidden sm:inline-flex text-[10px] bg-blue-50 text-[#1560aa] border-blue-200">
-              Gradient BG
-            </Badge>
-            <Badge variant="outline" className="text-[10px] bg-slate-100 text-slate-600 border-slate-200 gap-1">
-              <Lock className="h-3 w-3" /> Fixed
-            </Badge>
           </div>
-        </CardHeader>
 
-        {!collapsedMap.home && (
-          <CardContent className="p-4 sm:p-5 space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
             <div className="space-y-1.5">
-              <Label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                Top Small Badge Text
+              <Label className="text-xs font-medium text-slate-700">
+                Primary Action Button Text
               </Label>
               <Input
-                value={typeof content.heroBadge === "string" ? content.heroBadge : ""}
-                onChange={(e) => updateField("heroBadge", e.target.value)}
-                placeholder="e.g. Trusted Healthcare"
-                className="text-xs h-9 max-w-md"
+                value={typeof content.heroCtaPrimary === "string" ? content.heroCtaPrimary : ""}
+                onChange={(e) => updateField("heroCtaPrimary", e.target.value)}
+                placeholder="e.g. Track Appointment"
+                className="text-xs h-9"
               />
             </div>
-
             <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <Label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Hero Main Headline / Tagline
-                </Label>
-                {renderRegenButton("tagline", "Hero Tagline")}
-              </div>
-              <Input
-                maxLength={150}
-                value={typeof content.tagline === "string" ? content.tagline : ""}
-                onChange={(e) => updateField("tagline", e.target.value)}
-                placeholder="e.g. Personalized Medical Care You Can Trust"
-                className="text-sm font-medium h-10"
-              />
-              <div className="flex justify-end text-[10px] text-muted-foreground">
-                <span>{(content.tagline || "").length}/150 chars</span>
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <Label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {introLabel} (Hero Subtitle)
-                </Label>
-                {renderRegenButton(introKey, "Hero Subtitle")}
-              </div>
-              <textarea
-                maxLength={350}
-                rows={3}
-                value={typeof content[introKey] === "string" ? (content[introKey] as string) : ""}
-                onChange={(e) => updateField(introKey, e.target.value)}
-                placeholder="Concise clinical summary introducing your practice..."
-                className="w-full text-xs rounded-md border border-slate-200 dark:border-slate-800 bg-transparent p-3 leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#1a76d1]/20 focus:border-[#1a76d1]"
-              />
-              <div className="flex justify-end text-[10px] text-muted-foreground">
-                <span>{((content[introKey] as string) || "").length}/350 chars</span>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
-              <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Primary Action Button Text
-                </Label>
-                <Input
-                  value={typeof content.heroCtaPrimary === "string" ? content.heroCtaPrimary : ""}
-                  onChange={(e) => updateField("heroCtaPrimary", e.target.value)}
-                  placeholder="e.g. Track Appointment"
-                  className="text-xs h-9"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Secondary Action Button Text
-                </Label>
-                <Input
-                  value={typeof content.heroCtaSecondary === "string" ? content.heroCtaSecondary : ""}
-                  onChange={(e) => updateField("heroCtaSecondary", e.target.value)}
-                  placeholder="e.g. Explore Services"
-                  className="text-xs h-9"
-                />
-              </div>
-            </div>
-          </CardContent>
-        )}
-      </Card>
-
-      {/* SECTION 2 (LOCKED): ABOUT & CLINICAL PROFILE */}
-      <Card
-        ref={(el) => { sectionRefs.current.about = el; }}
-        className="bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 shadow-sm scroll-mt-24"
-      >
-        <CardHeader className="py-3 px-4 sm:px-5 bg-slate-50 dark:bg-slate-800/40 border-b border-slate-100 dark:border-slate-800 flex flex-row items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={() => toggleCollapse("about")}
-            className="flex items-center gap-2.5 text-left min-w-0 cursor-pointer"
-          >
-            {collapsedMap.about ? (
-              <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
-            ) : (
-              <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" />
-            )}
-            <span className="w-6 h-6 rounded-full bg-blue-100 text-[#1560aa] text-xs font-bold flex items-center justify-center shrink-0">
-              2
-            </span>
-            <div className="min-w-0">
-              <CardTitle className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                About &amp; Clinical Profile (#about)
-              </CardTitle>
-              <CardDescription className="text-[11px] text-muted-foreground truncate">
-                Clinical narrative, practice care philosophy, facility info card title, and booking button.
-              </CardDescription>
-            </div>
-          </button>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <Badge variant="outline" className="hidden sm:inline-flex text-[10px] bg-white text-slate-600 border-slate-200">
-              Simple BG
-            </Badge>
-            <Badge variant="outline" className="text-[10px] bg-slate-100 text-slate-600 border-slate-200 gap-1">
-              <Lock className="h-3 w-3" /> Fixed
-            </Badge>
-          </div>
-        </CardHeader>
-
-        {!collapsedMap.about && (
-          <CardContent className="p-4 sm:p-5 space-y-4">
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Section Small Badge
-                </Label>
-                <Input
-                  value={typeof content.aboutBadge === "string" ? content.aboutBadge : ""}
-                  onChange={(e) => updateField("aboutBadge", e.target.value)}
-                  placeholder="e.g. About Practice"
-                  className="text-xs h-9"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Section Title
-                </Label>
-                <Input
-                  value={typeof content.aboutTitle === "string" ? content.aboutTitle : ""}
-                  onChange={(e) => updateField("aboutTitle", e.target.value)}
-                  placeholder="e.g. About Our Practice"
-                  className="text-xs h-9"
-                />
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <Label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {isHospitalTarget ? "About Hospital & Healthcare Mission" : "Doctor Clinical Bio & Narrative"}
-                </Label>
-                {renderRegenButton("about", "About Section")}
-              </div>
-              <textarea
-                maxLength={1500}
-                rows={4}
-                value={typeof content.about === "string" ? content.about : ""}
-                onChange={(e) => updateField("about", e.target.value)}
-                placeholder="Comprehensive clinical background, credentials, patient management principles..."
-                className="w-full text-xs rounded-md border border-slate-200 dark:border-slate-800 bg-transparent p-3 leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#1a76d1]/20 focus:border-[#1a76d1]"
-              />
-              <div className="flex justify-end text-[10px] text-muted-foreground">
-                <span>{(content.about || "").length}/1500 chars</span>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Facility / Clinic Info Card Title
-                </Label>
-                <Input
-                  value={typeof content.aboutFacilityCardTitle === "string" ? content.aboutFacilityCardTitle : ""}
-                  onChange={(e) => updateField("aboutFacilityCardTitle", e.target.value)}
-                  placeholder="e.g. Clinic Information"
-                  className="text-xs h-9"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  About Section Action Button Text
-                </Label>
-                <Input
-                  value={typeof content.aboutCtaButton === "string" ? content.aboutCtaButton : ""}
-                  onChange={(e) => updateField("aboutCtaButton", e.target.value)}
-                  placeholder="e.g. Book Your Visit Today"
-                  className="text-xs h-9"
-                />
-              </div>
-            </div>
-          </CardContent>
-        )}
-      </Card>
-
-      {/* DYNAMIC MIDDLE SECTIONS (IN EXACT CUSTOM ORDER) */}
-      {sectionOrder.map((secId, index) => {
-        const meta = sectionMetaMap[secId];
-        const isHidden = hiddenSet.has(secId);
-        const isCollapsed = collapsedMap[secId] ?? false;
-        const parity = liveBgParityMap[secId];
-
-        return (
-          <Card
-            key={secId}
-            ref={(el) => { sectionRefs.current[secId] = el; }}
-            className={cn(
-              "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 shadow-sm scroll-mt-24 transition-opacity",
-              isHidden && "border-dashed bg-slate-50/40"
-            )}
-          >
-            <CardHeader className="py-3 px-4 sm:px-5 bg-slate-50 dark:bg-slate-800/40 border-b border-slate-100 dark:border-slate-800">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => toggleCollapse(secId)}
-                  className="flex items-center gap-2.5 text-left min-w-0 cursor-pointer"
-                >
-                  {isCollapsed ? (
-                    <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
-                  ) : (
-                    <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" />
-                  )}
-                  <span
-                    className={cn(
-                      "w-6 h-6 rounded-full text-xs font-bold flex items-center justify-center shrink-0",
-                      isHidden
-                        ? "bg-slate-200 text-slate-500"
-                        : "bg-blue-100 text-[#1560aa]"
-                    )}
-                  >
-                    {index + 3}
-                  </span>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <CardTitle className={cn("text-sm font-semibold truncate", isHidden ? "text-slate-500 line-through" : "text-slate-900 dark:text-white")}>
-                        {meta.cardTitle}
-                      </CardTitle>
-                      <span className="text-[10px] font-mono text-slate-400">{meta.anchor}</span>
-                    </div>
-                    <CardDescription className="text-[11px] text-muted-foreground truncate">
-                      {meta.cardDesc}
-                    </CardDescription>
-                  </div>
-                </button>
-
-                {/* Controls: BG Indicator + Move Up/Down + ON/OFF Switch */}
-                <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
-                  {isHidden ? (
-                    <Badge variant="outline" className="text-[10px] bg-amber-50 text-amber-700 border-amber-200 gap-1">
-                      <EyeOff className="h-3 w-3" /> Hidden
-                    </Badge>
-                  ) : parity === "GRADIENT" ? (
-                    <Badge variant="outline" className="text-[10px] bg-blue-50 text-[#1560aa] border-blue-200">
-                      Gradient BG
-                    </Badge>
-                  ) : parity === "SIMPLE" ? (
-                    <Badge variant="outline" className="text-[10px] bg-white text-slate-600 border-slate-200">
-                      Simple BG
-                    </Badge>
-                  ) : null}
-
-                  <div className="flex items-center border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900 p-0.5">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      disabled={index === 0}
-                      onClick={() => moveMiddleSection(secId, "up")}
-                      className="h-6 w-6 p-0 text-slate-600 hover:text-[#1a76d1] disabled:opacity-30"
-                      title="Move section up"
-                    >
-                      <ArrowUp className="h-3.5 w-3.5" />
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      disabled={index === sectionOrder.length - 1}
-                      onClick={() => moveMiddleSection(secId, "down")}
-                      className="h-6 w-6 p-0 text-slate-600 hover:text-[#1a76d1] disabled:opacity-30"
-                      title="Move section down"
-                    >
-                      <ArrowDown className="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
-
-                  <label className="flex items-center gap-1.5 pl-1 cursor-pointer select-none">
-                    <Switch
-                      checked={!isHidden}
-                      onCheckedChange={(checked) => toggleSectionVisibility(secId, checked)}
-                      aria-label={`Toggle ${meta.cardTitle} visibility`}
-                    />
-                    <span className={cn("text-[11px] font-semibold w-7", isHidden ? "text-slate-400" : "text-emerald-600")}>
-                      {isHidden ? "OFF" : "ON"}
-                    </span>
-                  </label>
-                </div>
-              </div>
-            </CardHeader>
-
-            {isHidden ? (
-              <CardContent className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-500">
-                <div className="flex items-center gap-2">
-                  <Eye className="h-4 w-4 text-slate-400 shrink-0" />
-                  <span>
-                    This section is currently <strong>OFF</strong> and hidden on your live website. Remaining sections automatically maintain Gradient / Simple order.
-                  </span>
-                </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => toggleCollapse(secId)}
-                  className="text-[11px] h-7 shrink-0 self-start sm:self-auto"
-                >
-                  {isCollapsed ? "Edit Content Anyway" : "Hide Fields"}
-                </Button>
-              </CardContent>
-            ) : null}
-
-            {!isCollapsed && (
-              <CardContent className={cn("p-4 sm:p-5", isHidden && "pt-0 opacity-75")}>
-                {renderMiddleSectionBody(secId)}
-              </CardContent>
-            )}
-          </Card>
-        );
-      })}
-
-      {/* LOCKED FOOTER SECTION */}
-      <Card
-        ref={(el) => { sectionRefs.current.footer = el; }}
-        className="bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 shadow-sm scroll-mt-24"
-      >
-        <CardHeader className="py-3 px-4 sm:px-5 bg-slate-50 dark:bg-slate-800/40 border-b border-slate-100 dark:border-slate-800 flex flex-row items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={() => toggleCollapse("footer")}
-            className="flex items-center gap-2.5 text-left min-w-0 cursor-pointer"
-          >
-            {collapsedMap.footer ? (
-              <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
-            ) : (
-              <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" />
-            )}
-            <span className="w-6 h-6 rounded-full bg-slate-800 text-white text-xs font-bold flex items-center justify-center shrink-0">
-              {sectionOrder.length + 3}
-            </span>
-            <div className="min-w-0">
-              <CardTitle className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                Footer Section (#contact)
-              </CardTitle>
-              <CardDescription className="text-[11px] text-muted-foreground truncate">
-                Bottom contact band: quick navigation links, hours summary, and copyright notice.
-              </CardDescription>
-            </div>
-          </button>
-          <Badge variant="outline" className="text-[10px] bg-slate-100 text-slate-600 border-slate-200 gap-1 shrink-0">
-            <Lock className="h-3 w-3" /> Fixed at Bottom
-          </Badge>
-        </CardHeader>
-
-        {!collapsedMap.footer && (
-          <CardContent className="p-4 sm:p-5 space-y-4">
-            <div className="space-y-1.5">
-              <Label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                Footer Practice Description
+              <Label className="text-xs font-medium text-slate-700">
+                Secondary Action Button Text
               </Label>
-              <textarea
-                rows={2}
-                value={typeof content.footerAbout === "string" ? content.footerAbout : ""}
-                onChange={(e) => updateField("footerAbout", e.target.value)}
-                placeholder="e.g. Committed to providing clinical excellence, advanced diagnostics, and compassionate patient care."
-                className="w-full text-xs rounded-md border border-slate-200 dark:border-slate-800 bg-transparent p-2.5 focus:outline-none focus:ring-1 focus:ring-[#1a76d1]"
+              <Input
+                value={typeof content.heroCtaSecondary === "string" ? content.heroCtaSecondary : ""}
+                onChange={(e) => updateField("heroCtaSecondary", e.target.value)}
+                placeholder="e.g. Explore Services"
+                className="text-xs h-9"
               />
             </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Hours Box Title
-                </Label>
-                <Input
-                  value={typeof content.footerHoursTitle === "string" ? content.footerHoursTitle : ""}
-                  onChange={(e) => updateField("footerHoursTitle", e.target.value)}
-                  placeholder="e.g. Consultation Hours"
-                  className="text-xs h-9"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Hours Schedule Notice
-                </Label>
-                <Input
-                  value={typeof content.footerHoursNotice === "string" ? content.footerHoursNotice : ""}
-                  onChange={(e) => updateField("footerHoursNotice", e.target.value)}
-                  placeholder="e.g. Standard OPD schedule from Monday to Saturday."
-                  className="text-xs h-9"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Walk-ins / Appointment Note
-                </Label>
-                <Input
-                  value={typeof content.footerHoursWalkinNotice === "string" ? content.footerHoursWalkinNotice : ""}
-                  onChange={(e) => updateField("footerHoursWalkinNotice", e.target.value)}
-                  placeholder="e.g. Walk-ins and appointments are welcome during practice hours."
-                  className="text-xs h-9"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Footer Copyright Text
-                </Label>
-                <Input
-                  value={typeof content.footerCopyright === "string" ? content.footerCopyright : ""}
-                  onChange={(e) => updateField("footerCopyright", e.target.value)}
-                  placeholder="e.g. © 2026 Practice Name. All healthcare rights reserved."
-                  className="text-xs h-9"
-                />
-              </div>
-            </div>
-          </CardContent>
-        )}
-      </Card>
-
-      {/* SEO METADATA & GOOGLE LIVE PREVIEW */}
-      <Card className="bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 shadow-sm">
-        <CardHeader className="py-3 px-4 sm:px-5 bg-slate-50 dark:bg-slate-800/40 border-b border-slate-100 dark:border-slate-800 flex flex-row items-center justify-between gap-2">
-          <div>
-            <CardTitle className="text-sm font-semibold text-slate-900 dark:text-white">
-              Google Search (SEO) Title, Meta &amp; Snippet Preview
-            </CardTitle>
-            <CardDescription className="text-[11px] text-muted-foreground">
-              Controls how your website appears in Google search results and link previews.
-            </CardDescription>
           </div>
-          <Badge variant="outline" className="text-[10px] bg-slate-100 text-slate-600 border-slate-200 shrink-0">
-            SEO Metadata
-          </Badge>
-        </CardHeader>
-        <CardContent className="p-4 sm:p-5 space-y-4">
+        </div>
+      );
+    }
+
+    if (activeSection === "about") {
+      return (
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <Label className="text-xs font-medium text-slate-700">
+                Section Small Badge
+              </Label>
+              <Input
+                value={typeof content.aboutBadge === "string" ? content.aboutBadge : ""}
+                onChange={(e) => updateField("aboutBadge", e.target.value)}
+                placeholder="e.g. About Practice"
+                className="text-xs h-9"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs font-medium text-slate-700">
+                Section Title
+              </Label>
+              <Input
+                value={typeof content.aboutTitle === "string" ? content.aboutTitle : ""}
+                onChange={(e) => updateField("aboutTitle", e.target.value)}
+                placeholder="e.g. About Our Practice"
+                className="text-xs h-9"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <Label className="text-xs font-medium text-slate-700">
+                {isHospitalTarget ? "About Hospital & Healthcare Mission" : "Doctor Clinical Bio & Narrative"}
+              </Label>
+              {renderRegenButton("about", "About Section")}
+            </div>
+            <textarea
+              maxLength={1500}
+              rows={5}
+              value={typeof content.about === "string" ? content.about : ""}
+              onChange={(e) => updateField("about", e.target.value)}
+              placeholder="Comprehensive clinical background, credentials, patient management principles..."
+              className="w-full text-xs rounded-lg border border-slate-200 bg-white p-3 leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#1a76d1]/20 focus:border-[#1a76d1]"
+            />
+            <div className="flex justify-end text-[10px] text-muted-foreground">
+              <span>{(content.about || "").length}/1500 chars</span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <Label className="text-xs font-medium text-slate-700">
+                Facility / Clinic Info Card Title
+              </Label>
+              <Input
+                value={typeof content.aboutFacilityCardTitle === "string" ? content.aboutFacilityCardTitle : ""}
+                onChange={(e) => updateField("aboutFacilityCardTitle", e.target.value)}
+                placeholder="e.g. Clinic Information"
+                className="text-xs h-9"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs font-medium text-slate-700">
+                About Section Action Button Text
+              </Label>
+              <Input
+                value={typeof content.aboutCtaButton === "string" ? content.aboutCtaButton : ""}
+                onChange={(e) => updateField("aboutCtaButton", e.target.value)}
+                placeholder="e.g. Book Your Visit Today"
+                className="text-xs h-9"
+              />
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (activeSection === "footer") {
+      return (
+        <div className="space-y-5">
+          <div className="space-y-1.5">
+            <Label className="text-xs font-medium text-slate-700">
+              Footer Practice Description
+            </Label>
+            <textarea
+              rows={3}
+              value={typeof content.footerAbout === "string" ? content.footerAbout : ""}
+              onChange={(e) => updateField("footerAbout", e.target.value)}
+              placeholder="e.g. Committed to providing clinical excellence, advanced diagnostics, and compassionate patient care."
+              className="w-full text-xs rounded-lg border border-slate-200 bg-white p-3 leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#1a76d1]/20 focus:border-[#1a76d1]"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <Label className="text-xs font-medium text-slate-700">
+                Hours Box Title
+              </Label>
+              <Input
+                value={typeof content.footerHoursTitle === "string" ? content.footerHoursTitle : ""}
+                onChange={(e) => updateField("footerHoursTitle", e.target.value)}
+                placeholder="e.g. Consultation Hours"
+                className="text-xs h-9"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs font-medium text-slate-700">
+                Hours Schedule Notice
+              </Label>
+              <Input
+                value={typeof content.footerHoursNotice === "string" ? content.footerHoursNotice : ""}
+                onChange={(e) => updateField("footerHoursNotice", e.target.value)}
+                placeholder="e.g. Standard OPD schedule from Monday to Saturday."
+                className="text-xs h-9"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <Label className="text-xs font-medium text-slate-700">
+                Walk-ins / Appointment Note
+              </Label>
+              <Input
+                value={typeof content.footerHoursWalkinNotice === "string" ? content.footerHoursWalkinNotice : ""}
+                onChange={(e) => updateField("footerHoursWalkinNotice", e.target.value)}
+                placeholder="e.g. Walk-ins and appointments are welcome during practice hours."
+                className="text-xs h-9"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs font-medium text-slate-700">
+                Footer Copyright Text
+              </Label>
+              <Input
+                value={typeof content.footerCopyright === "string" ? content.footerCopyright : ""}
+                onChange={(e) => updateField("footerCopyright", e.target.value)}
+                placeholder="e.g. © 2026 Practice Name. All healthcare rights reserved."
+                className="text-xs h-9"
+              />
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (activeSection === "seo") {
+      const previewPath = publicSlug || targetId;
+      return (
+        <div className="space-y-5">
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <Label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+              <Label className="text-xs font-medium text-slate-700">
                 SEO Meta Title
               </Label>
               <span className={`text-[11px] font-mono ${seoTitle.length > 70 ? "text-destructive font-semibold" : "text-muted-foreground"}`}>
@@ -2003,7 +1684,7 @@ export function AIContentPanel({
 
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <Label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+              <Label className="text-xs font-medium text-slate-700">
                 SEO Meta Description
               </Label>
               <span className={`text-[11px] font-mono ${seoDescription.length > 160 ? "text-destructive font-semibold" : "text-muted-foreground"}`}>
@@ -2011,11 +1692,11 @@ export function AIContentPanel({
               </span>
             </div>
             <textarea
-              rows={2}
+              rows={3}
               value={seoDescription}
               onChange={(e) => updateField("seoDescription", e.target.value)}
               placeholder="Brief summary displayed on Google search and when sharing website links..."
-              className="w-full text-xs rounded border border-slate-200 dark:border-slate-800 bg-transparent p-2.5 focus:outline-none focus:ring-1 focus:ring-[#1a76d1]"
+              className="w-full text-xs rounded-lg border border-slate-200 bg-white p-3 leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#1a76d1]/20 focus:border-[#1a76d1]"
             />
           </div>
 
@@ -2023,70 +1704,456 @@ export function AIContentPanel({
             <Label className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block mb-2">
               Google Search Snippet Preview
             </Label>
-            <div className="p-3.5 bg-slate-50 dark:bg-slate-800/50 rounded-lg border border-slate-200 dark:border-slate-800 space-y-1">
-              <div className="text-xs text-[#1560aa] truncate">
-                https://doczeno.vercel.app/{targetId}
+            <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-1">
+              <div className="text-xs text-[#1560aa] truncate font-mono">
+                https://doczeno.vercel.app/{previewPath}
               </div>
-              <div className="text-sm font-medium text-blue-700 dark:text-blue-400 truncate">
+              <div className="text-sm font-semibold text-blue-700 truncate">
                 {seoTitle || "Doctor & Clinic Website | Doczeno Healthcare"}
               </div>
-              <div className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2">
+              <div className="text-xs text-slate-600 line-clamp-2">
                 {seoDescription || "Consult specialist doctor. View consultation hours, clinic services, treatments, patient FAQs, and book online appointments."}
               </div>
             </div>
           </div>
-        </CardContent>
-      </Card>
-
-      {/* BOTTOM SAVE ACTION BAR */}
-      <div className="p-4 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="text-xs text-muted-foreground flex items-center gap-1.5">
-          {isDirty ? (
-            <span className="text-amber-600 font-medium">
-              You have unsaved edits (content, order, or visibility). Click Save to update live website immediately.
-            </span>
-          ) : (
-            <span className="text-[#1a76d1] font-medium flex items-center gap-1">
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              All content, ordering &amp; visibility settings are synced with your live website.
-            </span>
-          )}
         </div>
+      );
+    }
 
-        <div className="flex items-center gap-2 shrink-0">
-          {isDirty && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={handleDiscard}
-              disabled={isSaving}
-              className="text-xs h-9 gap-1.5"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Discard
-            </Button>
-          )}
+    return renderMiddleSectionBody(activeSection);
+  };
 
-          <Button
-            type="button"
-            onClick={handleSave}
-            disabled={isSaving || !isDirty}
-            size="sm"
-            className="text-xs font-semibold h-9 px-5 bg-[#1a76d1] hover:bg-[#1560aa] text-white gap-2 shadow-sm"
-          >
-            {isSaving ? (
-              <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                Updating Live Website...
-              </>
-            ) : (
-              <>
-                <Save className="w-4 h-4" />
-                Save Changes to Live Website
-              </>
+  return (
+    <div className="space-y-5">
+      {/* CLEAN MASTER-DETAIL STUDIO GRID */}
+      <div className="grid grid-cols-1 lg:grid-cols-[290px_minmax(0,1fr)] gap-5 items-start">
+        {/* LEFT NAVIGATION & PAGE FLOW OUTLINE */}
+        <Card className="bg-white border-slate-200 rounded-xl shadow-xs overflow-hidden lg:sticky lg:top-6">
+          <div className="px-4 py-3 bg-slate-50/80 border-b border-slate-100 flex items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                Website Sections
+              </h3>
+              <p className="text-[11px] text-slate-500">Top-to-bottom visitor flow</p>
+            </div>
+            <Badge variant="outline" className="text-[10px] bg-white text-slate-600 border-slate-200">
+              {orderedEditorSections.length} Panels
+            </Badge>
+          </div>
+
+          <div className="divide-y divide-slate-100">
+            {/* Fixed Top Sections */}
+            <div className="p-2 space-y-1">
+              <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                Fixed Header Flow
+              </div>
+              {(["home", "about"] as const).map((secId, idx) => {
+                const isSelected = activeSection === secId;
+                return (
+                  <button
+                    key={secId}
+                    type="button"
+                    onClick={() => scrollToSectionCard(secId, true)}
+                    className={cn(
+                      "w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left text-xs transition-all cursor-pointer border",
+                      isSelected
+                        ? "bg-blue-50/90 border-[#1a76d1]/50 text-[#1560aa] font-semibold shadow-2xs"
+                        : "border-transparent text-slate-700 hover:bg-slate-50"
+                    )}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={cn(
+                          "w-5 h-5 rounded-full text-[10px] font-bold flex items-center justify-center shrink-0",
+                          isSelected ? "bg-[#1a76d1] text-white" : "bg-blue-50 text-[#1560aa]"
+                        )}
+                      >
+                        {idx + 1}
+                      </span>
+                      <span className="truncate">
+                        {secId === "home" ? "Hero & Banner" : "About & Profile"}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">
+                        {secId === "home" ? "Gradient" : "Simple"}
+                      </span>
+                      <Lock className="h-3 w-3 text-slate-400" />
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Reorderable & Toggleable Middle Sections */}
+            <div className="p-2 space-y-1">
+              <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center justify-between">
+                <span>Body Sections</span>
+                <span className="font-normal text-[10px] lowercase text-slate-400">order &amp; on/off</span>
+              </div>
+
+              {sectionOrder.map((secId, index) => {
+                const meta = sectionMetaMap[secId];
+                const isSelected = activeSection === secId;
+                const isHidden = hiddenSet.has(secId);
+                const parity = liveBgParityMap[secId];
+
+                return (
+                  <div
+                    key={secId}
+                    onClick={() => scrollToSectionCard(secId, true)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        scrollToSectionCard(secId, true);
+                      }
+                    }}
+                    className={cn(
+                      "w-full flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-lg text-xs transition-all cursor-pointer border",
+                      isSelected
+                        ? "bg-blue-50/90 border-[#1a76d1]/50 text-[#1560aa] shadow-2xs"
+                        : "border-transparent text-slate-700 hover:bg-slate-50"
+                    )}
+                  >
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <span
+                        className={cn(
+                          "w-5 h-5 rounded-full text-[10px] font-bold flex items-center justify-center shrink-0",
+                          isSelected
+                            ? "bg-[#1a76d1] text-white"
+                            : isHidden
+                            ? "bg-slate-100 text-slate-400"
+                            : "bg-blue-50 text-[#1560aa]"
+                        )}
+                      >
+                        {index + 3}
+                      </span>
+                      <div className="min-w-0">
+                        <div className={cn("font-medium truncate flex items-center gap-1.5", isSelected && "font-semibold", isHidden && "line-through text-slate-400")}>
+                          <span className="truncate">{meta.shortLabel}</span>
+                          {secId === "custom" && !content.customSection?.enabled && (
+                            <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-blue-50 text-[#1a76d1] border border-blue-200 shrink-0">
+                              + Add
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] text-slate-400">
+                          {isHidden
+                            ? "Hidden on site"
+                            : parity === "GRADIENT"
+                            ? "Gradient BG"
+                            : parity === "SIMPLE"
+                            ? "Simple BG"
+                            : secId === "custom"
+                            ? "Add extra section"
+                            : "Needs content"}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div
+                      className="flex items-center gap-0.5 shrink-0"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={index === 0}
+                        onClick={() => moveMiddleSection(secId, "up")}
+                        className="h-6 w-5 p-0 text-slate-500 hover:text-[#1a76d1] disabled:opacity-25"
+                        title="Move section up"
+                      >
+                        <ArrowUp className="h-3 w-3" />
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={index === sectionOrder.length - 1}
+                        onClick={() => moveMiddleSection(secId, "down")}
+                        className="h-6 w-5 p-0 text-slate-500 hover:text-[#1a76d1] disabled:opacity-25"
+                        title="Move section down"
+                      >
+                        <ArrowDown className="h-3 w-3" />
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => toggleSectionVisibility(secId, isHidden)}
+                        className={cn(
+                          "h-6 w-6 p-0 ml-0.5",
+                          isHidden
+                            ? "text-amber-600 hover:bg-amber-50"
+                            : "text-[#1a76d1] hover:bg-blue-50"
+                        )}
+                        title={isHidden ? "Show section on website" : "Hide section on website"}
+                      >
+                        {isHidden ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Footer & SEO */}
+            <div className="p-2 space-y-1">
+              <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                Footer &amp; Search SEO
+              </div>
+              <button
+                type="button"
+                onClick={() => scrollToSectionCard("footer", true)}
+                className={cn(
+                  "w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left text-xs transition-all cursor-pointer border",
+                  activeSection === "footer"
+                    ? "bg-blue-50/90 border-[#1a76d1]/50 text-[#1560aa] font-semibold shadow-2xs"
+                    : "border-transparent text-slate-700 hover:bg-slate-50"
+                )}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className={cn(
+                      "w-5 h-5 rounded-full text-[10px] font-bold flex items-center justify-center shrink-0",
+                      activeSection === "footer" ? "bg-[#1a76d1] text-white" : "bg-slate-800 text-white"
+                    )}
+                  >
+                    {sectionOrder.length + 3}
+                  </span>
+                  <span className="truncate">Footer (#contact)</span>
+                </div>
+                <Lock className="h-3 w-3 text-slate-400 shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => scrollToSectionCard("seo", true)}
+                className={cn(
+                  "w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left text-xs transition-all cursor-pointer border",
+                  activeSection === "seo"
+                    ? "bg-blue-50/90 border-[#1a76d1]/50 text-[#1560aa] font-semibold shadow-2xs"
+                    : "border-transparent text-slate-700 hover:bg-slate-50"
+                )}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className={cn(
+                      "w-5 h-5 rounded-full text-[10px] font-bold flex items-center justify-center shrink-0",
+                      activeSection === "seo" ? "bg-[#1a76d1] text-white" : "bg-blue-50 text-[#1560aa]"
+                    )}
+                  >
+                    <Search className="h-3 w-3" />
+                  </span>
+                  <span className="truncate">Google SEO &amp; Snippet</span>
+                </div>
+                <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 shrink-0">
+                  Meta
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="px-4 py-2.5 bg-slate-50/70 border-t border-slate-100 text-[11px] text-slate-500">
+            Live sections alternate Gradient / Simple backgrounds automatically.
+          </div>
+        </Card>
+
+        {/* RIGHT FOCUSED SECTION EDITOR CANVAS */}
+        <div ref={editorPanelRef} className="scroll-mt-28 min-w-0">
+          <Card className="bg-white border-slate-200 rounded-xl shadow-xs overflow-hidden">
+            {/* Clean Section Header */}
+            <CardHeader className="px-5 py-4 bg-slate-50/80 border-b border-slate-100">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-3 min-w-0">
+                  <span className="w-7 h-7 rounded-lg bg-[#1a76d1] text-white text-xs font-bold flex items-center justify-center shrink-0 mt-0.5">
+                    {activeMeta.stepLabel}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <CardTitle className="text-base font-bold text-slate-900">
+                        {activeMeta.title}
+                      </CardTitle>
+                      <span className="text-[11px] font-mono text-slate-400">
+                        {activeMeta.anchor}
+                      </span>
+                    </div>
+                    <CardDescription className="text-xs text-slate-500 mt-0.5">
+                      {activeMeta.desc}
+                    </CardDescription>
+                  </div>
+                </div>
+
+                {/* Section Controls */}
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  {activeMeta.locked && (
+                    <>
+                      {activeMeta.fixedParity === "GRADIENT" && (
+                        <Badge variant="outline" className="text-[10px] bg-blue-50 text-[#1560aa] border-blue-200">
+                          Gradient BG
+                        </Badge>
+                      )}
+                      {activeMeta.fixedParity === "SIMPLE" && (
+                        <Badge variant="outline" className="text-[10px] bg-white text-slate-600 border-slate-200">
+                          Simple BG
+                        </Badge>
+                      )}
+                      <Badge variant="outline" className="text-[10px] bg-slate-100 text-slate-600 border-slate-200 gap-1">
+                        <Lock className="h-3 w-3" /> Fixed Position
+                      </Badge>
+                    </>
+                  )}
+
+                  {activeIsMiddle && (
+                    <>
+                      {activeIsHidden ? (
+                        <Badge variant="outline" className="text-[10px] bg-amber-50 text-amber-700 border-amber-200 gap-1">
+                          <EyeOff className="h-3 w-3" /> Hidden
+                        </Badge>
+                      ) : activeParity === "GRADIENT" ? (
+                        <Badge variant="outline" className="text-[10px] bg-blue-50 text-[#1560aa] border-blue-200">
+                          Gradient BG
+                        </Badge>
+                      ) : activeParity === "SIMPLE" ? (
+                        <Badge variant="outline" className="text-[10px] bg-white text-slate-600 border-slate-200">
+                          Simple BG
+                        </Badge>
+                      ) : null}
+
+                      <div className="flex items-center border border-slate-200 rounded-lg bg-white p-0.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          disabled={activeMiddleIdx <= 0}
+                          onClick={() => moveMiddleSection(activeSection, "up")}
+                          className="h-6 w-6 p-0 text-slate-600 hover:text-[#1a76d1] disabled:opacity-30"
+                          title="Move section up"
+                        >
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          disabled={activeMiddleIdx >= sectionOrder.length - 1}
+                          onClick={() => moveMiddleSection(activeSection, "down")}
+                          className="h-6 w-6 p-0 text-slate-600 hover:text-[#1a76d1] disabled:opacity-30"
+                          title="Move section down"
+                        >
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+
+                      <label className="flex items-center gap-1.5 pl-1 cursor-pointer select-none">
+                        <Switch
+                          checked={!activeIsHidden}
+                          onCheckedChange={(checked) => toggleSectionVisibility(activeSection, checked)}
+                          aria-label={`Toggle ${activeMeta.title} visibility`}
+                        />
+                        <span className={cn("text-[11px] font-bold w-7", activeIsHidden ? "text-slate-400" : "text-emerald-600")}>
+                          {activeIsHidden ? "OFF" : "ON"}
+                        </span>
+                      </label>
+                    </>
+                  )}
+                </div>
+              </div>
+            </CardHeader>
+
+            {/* Hidden State Notice */}
+            {activeIsMiddle && activeIsHidden && (
+              <div className="mx-5 mt-4 p-3 rounded-lg bg-amber-50 border border-amber-200 flex items-center gap-2 text-xs text-amber-800">
+                <Eye className="h-4 w-4 shrink-0 text-amber-600" />
+                <span>
+                  This section is currently turned <strong>OFF</strong> and hidden on your public website. Toggle the switch above ON when ready, then click Save.
+                </span>
+              </div>
             )}
-          </Button>
+
+            {/* Main Focused Editor Content */}
+            <CardContent className="p-5 sm:p-6">
+              {renderActiveSectionBody()}
+            </CardContent>
+
+            {/* Quick Section Footer Bar + Instant Save */}
+            <div className="px-5 py-3.5 bg-slate-50/70 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={!prevSectionId}
+                  onClick={() => prevSectionId && scrollToSectionCard(prevSectionId, true)}
+                  className="text-xs h-8 gap-1 rounded-lg bg-white"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  <span>{prevSectionId ? getSectionDisplayMeta(prevSectionId).shortLabel : "Start"}</span>
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={!nextSectionId}
+                  onClick={() => nextSectionId && scrollToSectionCard(nextSectionId, true)}
+                  className="text-xs h-8 gap-1 rounded-lg bg-white"
+                >
+                  <span>{nextSectionId ? getSectionDisplayMeta(nextSectionId).shortLabel : "End"}</span>
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap">
+                {isDirty ? (
+                  <span className="text-[11px] font-medium text-amber-600 mr-1">
+                    Unsaved edits in draft
+                  </span>
+                ) : (
+                  <span className="text-[11px] font-medium text-[#1560aa] flex items-center gap-1 mr-1">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Synced live
+                  </span>
+                )}
+
+                {isDirty && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleDiscard}
+                    disabled={isSaving}
+                    className="text-xs h-8 gap-1 rounded-lg bg-white"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Discard
+                  </Button>
+                )}
+
+                <Button
+                  type="button"
+                  onClick={handleSave}
+                  disabled={isSaving || !isDirty}
+                  size="sm"
+                  className="text-xs font-semibold h-8 px-4 bg-[#1a76d1] hover:bg-[#1560aa] text-white gap-1.5 rounded-lg shadow-xs"
+                >
+                  {isSaving ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      Saving...
+                    </>
+                  ) : (
+                    <>
+                      <Save className="w-3.5 h-3.5" />
+                      Save Changes to Live Website
+                    </>
+                  )}
+                </Button>
+              </div>
+            </div>
+          </Card>
         </div>
       </div>
     </div>

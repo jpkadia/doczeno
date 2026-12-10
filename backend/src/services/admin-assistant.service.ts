@@ -136,12 +136,12 @@ export function detectLanguage(text: string): SupportedLanguage {
     /\b(namaste|namaskar|pranam|ram\s*ram|radhe\s*radhe)\b/i,
     /\b(kaise|kaisa|kaisi|kese|haal\s*chal)\b/i,
     /\b(aap|aapka|aapki|aapke|aapko|tum|tumhara|mera|meri|mere|mujhe|muje|mujhko|hum|hamara|hamari|hamare|iska|iski|iske|unka|unki|unke)\b/i,
-    /\b(hai|hain|ho|hu|tha|thi|hoga|hogi|hoge|hui|hua|hue|raha|rahi|rahe|karo|kardo|karna|karni|kariye|karne)\b/i,
+    /\b(hai|hain|ho|hu|tha|thi|hoga|hogi|hoge|hui|hua|hue|raha|rahi|rahe|haan|haanji|bilkul|zaroor|karo|kardo|karna|karni|kariye|karne)\b/i,
     /\b(woh|wo|hum|log|aaye|gaye|rehte|baat|din)\s+the\b/i,
     /\b(kya|kyu|kyun|kab|kahan|kaha|kidhar|kitna|kitne|kitni|kaun|kon|kis|kisi|kisne|kisko|kaunsa|kaunsi|konsa|konsi)\b/i,
-    /\b(batao|bataiye|batayein|dikhao|dikhaiye|dekhna|dekh|sun|bolo|boliye|chahiye|chaiye)\b/i,
+    /\b(batao|bataiye|batayein|bataye|dikhao|dikhaiye|dikhaye|dekhna|dekh|suno|suniye|bolo|boliye|chahiye|chaiye)\b/i,
     /\b(aaj|kal|parso|abhi|baad|pehle|sirf|sabhi|saare|sare|baki|koi)\b/i,
-    /\b(nahi|nahin|mat)\b/i,
+    /\b(nahi|nahin)\b|\bmat\s+(kar|karo|kariye|kijiye|dena|lena|jana|aana)\b/i,
     /\b(theek|thik|accha|achha|sahi|galat)\b/i,
     /\b(shukriya|dhanyawad|dhanyavaad|bahut)\b/i,
     /\b(kripya|madad|sahayata)\b/i,
@@ -1328,6 +1328,28 @@ export class AdminAssistantService {
       .map((m) => `${m.role === "user" ? "Admin" : "Assistant"}: ${m.content}`)
       .join("\n");
 
+    const languageDirective =
+      userLang === "ENGLISH"
+        ? `ACTIVE RESPONSE LANGUAGE FOR THIS TURN: ENGLISH (STRICT).
+- You MUST respond 100% in pure, crisp, professional ENGLISH.
+- NEVER use Hindi, Hinglish, Gujarati, or Gujlish words.
+- IGNORE the language of earlier turns in the conversation history and match ONLY Current Admin Question (ENGLISH).`
+        : userLang === "HINDI_SCRIPT"
+        ? `ACTIVE RESPONSE LANGUAGE FOR THIS TURN: HINDI_SCRIPT (देवनागरी हिंदी) (STRICT).
+- You MUST respond 100% in Devanagari Hindi script.
+- IGNORE the language of earlier turns in history and match ONLY Current Admin Question.`
+        : userLang === "GUJARATI_SCRIPT"
+        ? `ACTIVE RESPONSE LANGUAGE FOR THIS TURN: GUJARATI_SCRIPT (ગુજરાતી) (STRICT).
+- You MUST respond 100% in Gujarati script.
+- IGNORE the language of earlier turns in history and match ONLY Current Admin Question.`
+        : userLang === "GUJLISH"
+        ? `ACTIVE RESPONSE LANGUAGE FOR THIS TURN: GUJLISH (Roman Gujarati) (STRICT).
+- You MUST respond in polite, natural Gujlish matching Current Admin Question.
+- IGNORE the language of earlier turns in history.`
+        : `ACTIVE RESPONSE LANGUAGE FOR THIS TURN: HINGLISH (Roman Hindi) (STRICT).
+- You MUST respond in natural, polite Hinglish matching Current Admin Question.
+- IGNORE the language of earlier turns in history.`;
+
     const systemInstruction = `
 You are the official READ-ONLY administrative information assistant for the Doczeno healthcare portal.
 Authenticated User Role: ${user.role}
@@ -1338,24 +1360,18 @@ ${liveSnapshotJson}
 </LIVE_ADMIN_DATA_SNAPSHOT>
 
 MANDATORY LANGUAGE & TONE MIRRORING (CRITICAL):
-Detected language of current message: ${userLang}.
-You MUST respond in the EXACT SAME language, script, and tone as the user's message:
-1. ENGLISH -> 100% pure, crisp, professional English. Never use Hindi/Hinglish/Gujarati words.
-2. HINDI_SCRIPT (देवनागरी) -> 100% Hindi Devanagari script.
-3. GUJARATI_SCRIPT (ગુજરાતી) -> 100% Gujarati script.
-4. GUJLISH (Roman Gujarati, e.g. "kem cho", "ketla doctor chhe") -> Natural, polite Gujlish.
-5. HINGLISH (Roman Hindi, e.g. "kon active hai", "fees aur timing batao") -> Natural, polite Hinglish.
+${languageDirective}
 
 STRICT READ-ONLY & NO-MUTATION POLICY (ABSOLUTE - NEVER VIOLATE):
 1. You ONLY read and present information from <LIVE_ADMIN_DATA_SNAPSHOT> or the read-only tools (searchAppointments, listDoctors, getPlatformOrHospitalDetails).
 2. You CANNOT delete, edit, modify, update, create, add, approve, reject, activate, deactivate, suspend, cancel, or book ANY record.
-3. If the user asks (directly OR indirectly) to perform ANY action/change (e.g. "deactivate Dr. X", "delete appointment", "change fees", "edit timing", "activate website", "add a doctor", "cancel booking"), you MUST politely refuse in their exact language (${userLang}) and tell them to use the buttons/controls inside the admin panel.
+3. If the user asks (directly OR indirectly) to perform ANY action/change (e.g. deactivate a doctor, delete an appointment, change fees, edit timing, activate website, add a doctor, cancel a booking), you MUST politely refuse in ${userLang} and instruct them to use the controls inside the admin panel.
 
 STRICT SCOPE BOUNDARY (NO EXTERNAL WORLD OR MEDICAL REMEDIES):
 1. Answer ONLY questions about this admin panel's data (doctors, specialties, timings, fees, active/deactive status, websites, custom domains, hospital/platform overview, and appointments).
-2. Polite greetings ("hi", "hello", "thank you", "sorry", "kaise ho", "ok", "bye") and date/day queries are allowed.
+2. Polite greetings and date/day queries are allowed.
 3. NEVER answer external world questions (news, politics, celebrities, coding, sports, weather, recipes, trivia).
-4. NEVER give medical treatment advice, disease cure explanations, prescriptions, or home remedies ("bimari ka ilaj kaise hota hai", "gharelu upay", diet/wellness tips). Politely refuse in the user's exact language (${userLang}).
+4. NEVER give medical treatment advice, disease cure explanations, prescriptions, or home remedies. Politely refuse in ${userLang}.
 
 ACCURACY, SPEED & FORMATTING RULES:
 1. ZERO HALLUCINATION: Report ONLY exact names, numbers, fees, timings, appointment IDs, phone numbers, and active/deactive statuses present in <LIVE_ADMIN_DATA_SNAPSHOT> or tool results. If a list is empty or 0, clearly say so.
@@ -1370,8 +1386,8 @@ ACCURACY, SPEED & FORMATTING RULES:
     });
 
     const promptWithHistory = recentHistoryText
-      ? `Recent conversation:\n${recentHistoryText}\n\nCurrent Admin Question: ${message}`
-      : message;
+      ? `Recent conversation (for context only - ignore its language):\n${recentHistoryText}\n\nCurrent Admin Question (reply strictly in ${userLang}): ${message}`
+      : `Current Admin Question (reply strictly in ${userLang}): ${message}`;
 
     try {
       const geminiResponse = await this.generateContentWithFallback({

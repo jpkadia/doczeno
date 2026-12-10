@@ -161,4 +161,157 @@ describe("Public Chatbot Booking Kill-Switch & Read-Only Admin Copilot", () => {
     expect(remedyRes.status).toBe(200);
     expect(remedyRes.body.response.toLowerCase()).toMatch(/ilaj|dawa|information|admin panel/);
   });
+
+  it("normalizes combined orgSlug/doctorSlug values across public chatbot and appointment tracking endpoints", async () => {
+    const { org } = await createHospitalFixture({ slug: "zydus" });
+    const { doctor } = await createHospitalDoctorFixture(org._id, org.slug, {
+      slug: "dr-parth-kadiya",
+      doctorName: "Parth Kadiya",
+    });
+
+    // 1. Chatbot called with combined orgSlug/doctorSlug in doctorSlug (and/or slug)
+    const chatRes = await request(app)
+      .post("/api/v1/chatbot/public/message")
+      .send({
+        slug: "zydus",
+        doctorSlug: "zydus/dr-parth-kadiya",
+        sessionId: "sess-combined-slug-1",
+        message: "what is the consultation fees?",
+      });
+
+    expect(chatRes.status).toBe(200);
+    expect(chatRes.body.response).toContain("500");
+
+    // 2. Live queue endpoint & slots endpoint accept combined orgSlug/doctorSlug cleanly
+    const liveQueueRes = await request(app)
+      .get("/api/v1/appointments/public-live-queue")
+      .query({ slug: "zydus", doctorSlug: "zydus/dr-parth-kadiya" });
+
+    expect(liveQueueRes.status).toBe(200);
+    expect(liveQueueRes.body.data.doctorName).toBe("Parth Kadiya");
+
+    // 3. Appointment booking + check-status with combined orgSlug/doctorSlug
+    const todayStr = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+    const bookRes = await request(app).post("/api/v1/appointments").send({
+      doctorId: doctor._id.toString(),
+      organizationId: org._id.toString(),
+      patientName: "Rahul Test",
+      patientAge: 30,
+      patientPhone: "9876543210",
+      appointmentDate: todayStr,
+      timeSlot: "09:00 AM - 08:00 PM",
+      notes: "Skin checkup",
+    });
+    expect(bookRes.status).toBe(201);
+
+    const statusRes = await request(app).post("/api/v1/appointments/check-status").send({
+      appointmentId: bookRes.body.data.appointmentId,
+      slug: "zydus",
+      doctorSlug: "zydus/dr-parth-kadiya",
+    });
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.body.data.doctorName).toBe("Parth Kadiya");
+  });
+
+  it("enforces website form booking OFF, tracking box OFF, chatbot tracking OFF, and global defaults for new websites", async () => {
+    const { token: superToken } = await createSuperadminFixture();
+    const { doctor } = await createOnlyDoctorFixture({
+      slug: "dr-controls-check",
+      doctorName: "Controls Doctor",
+    });
+
+    const todayStr = getTodayIstDateStr();
+
+    // Seed an appointment while booking is ON
+    const apptRes = await request(app).post("/api/v1/appointments").send({
+      doctorId: doctor._id.toString(),
+      patientName: "Asha Mehta",
+      patientAge: 34,
+      patientPhone: "9876501234",
+      appointmentDate: todayStr,
+      timeSlot: "09:00 AM - 08:00 PM",
+      notes: "Fever checkup",
+    });
+    expect(apptRes.status).toBe(201);
+    const apptId = apptRes.body.data.appointmentId;
+
+    // 1. Superadmin disables Form Booking, Status Box, and Chatbot Tracking for this doctor
+    const patchRes = await request(app)
+      .patch(`/api/v1/superadmin/doctors/${doctor._id.toString()}/chatbot-settings`)
+      .set("Authorization", `Bearer ${superToken}`)
+      .send({
+        isFormBookingEnabled: false,
+        isAppointmentTrackingBoxEnabled: false,
+        isChatbotTrackingEnabled: false,
+      });
+    expect(patchRes.status).toBe(200);
+
+    // Effective website data exposes OFF flags cleanly to public UI
+    const effRes = await request(app).get(`/api/v1/websites/effective/${doctor.slug}`);
+    expect(effRes.status).toBe(200);
+    expect(effRes.body.data.isFormBookingEnabled).toBe(false);
+    expect(effRes.body.data.isAppointmentTrackingBoxEnabled).toBe(false);
+    expect(effRes.body.data.isChatbotTrackingEnabled).toBe(false);
+
+    // Public WEBSITE_FORM booking is rejected (403 FORM_BOOKING_DISABLED), while ADMIN_PANEL remains allowed
+    const publicBookBlocked = await request(app).post("/api/v1/appointments").send({
+      doctorId: doctor._id.toString(),
+      patientName: "Blocked Web User",
+      patientAge: 28,
+      patientPhone: "9876509999",
+      appointmentDate: todayStr,
+      timeSlot: "09:00 AM - 08:00 PM",
+      notes: "Headache",
+      source: "WEBSITE_FORM",
+    });
+    expect(publicBookBlocked.status).toBe(403);
+    expect(publicBookBlocked.body.code).toBe("FORM_BOOKING_DISABLED");
+
+    const adminBookOk = await request(app).post("/api/v1/appointments").send({
+      doctorId: doctor._id.toString(),
+      patientName: "Walkin Patient",
+      patientAge: 29,
+      patientPhone: "9876508888",
+      appointmentDate: todayStr,
+      timeSlot: "09:00 AM - 08:00 PM",
+      notes: "Walk-in consultation",
+      source: "WALK_IN",
+    });
+    expect(adminBookOk.status).toBe(201);
+
+    // Public check-status endpoint is blocked when Status Box is OFF
+    const boxBlockedRes = await request(app).post("/api/v1/appointments/check-status").send({
+      appointmentId: apptId,
+      slug: doctor.slug,
+    });
+    expect(boxBlockedRes.status).toBe(403);
+    expect(boxBlockedRes.body.code).toBe("TRACKING_BOX_DISABLED");
+
+    // Public chatbot tracking is blocked when isChatbotTrackingEnabled is OFF
+    const chatTrackBlocked = await request(app)
+      .post("/api/v1/chatbot/public/message")
+      .send({
+        slug: doctor.slug,
+        sessionId: "sess-track-off",
+        message: `check appointment status ${apptId}`,
+      });
+    expect(chatTrackBlocked.status).toBe(200);
+    expect(chatTrackBlocked.body.response.toLowerCase()).toContain("turned off");
+
+    // 2. Superadmin updates Global Defaults & applies to all existing sites
+    const globalUpdateRes = await request(app)
+      .patch("/api/v1/superadmin/settings/website-controls")
+      .set("Authorization", `Bearer ${superToken}`)
+      .send({
+        isFormBookingEnabled: false,
+        isChatbotBookingEnabled: false,
+        isAppointmentTrackingBoxEnabled: false,
+        isChatbotTrackingEnabled: false,
+        isAiRegenerateEnabled: true,
+        applyToExisting: true,
+      });
+    expect(globalUpdateRes.status).toBe(200);
+    expect(globalUpdateRes.body.data.defaultWebsiteControls.isFormBookingEnabled).toBe(false);
+    expect(globalUpdateRes.body.data.defaultWebsiteControls.isAiRegenerateEnabled).toBe(true);
+  });
 });

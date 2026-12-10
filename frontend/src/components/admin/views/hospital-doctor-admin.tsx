@@ -31,7 +31,6 @@ import { Card, CardHeader, CardTitle, CardContent, CardDescription, CardFooter }
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
-import { Table, TableHeader, TableRow, TableHead, TableBody, TableCell } from "@/components/ui/table";
 import { DataTable, ColumnDef } from "@/components/ui/data-table";
 import {
   Dialog,
@@ -220,6 +219,9 @@ export function HospitalDoctorAdmin({
         await onSave(field);
         setSaveSuccess(true);
         setTimeout(() => setSaveSuccess(false), 2500);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : "Failed to update profile";
+        toast.error(msg);
       } finally {
         setIsSaving(false);
       }
@@ -231,7 +233,8 @@ export function HospitalDoctorAdmin({
     if (!clean || clean === data.slug) return;
     setIsSavingSlug(true);
     try {
-      const res = await apiClient.patch<{ success: boolean; message?: string }>("/doctors/me", { slug: clean });
+      const targetDocParam = data.id ? `?doctorId=${encodeURIComponent(data.id)}` : "";
+      const res = await apiClient.patch<{ success: boolean; message?: string }>(`/doctors/me${targetDocParam}`, { slug: clean });
       if (res.success) {
         toast.success("Doctor website URL slug updated successfully! Redirecting to your new admin portal...");
         setTimeout(() => {
@@ -655,85 +658,15 @@ export function HospitalDoctorAdmin({
                 View All
               </Button>
             </CardHeader>
-            <CardContent>
-              {appointments.length === 0 ? (
-                <div className="text-center py-8 text-xs text-slate-500">
-                  No appointment requests received yet.
-                </div>
-              ) : (
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Patient</TableHead>
-                      <TableHead>Age</TableHead>
-                      <TableHead>Phone</TableHead>
-                      <TableHead>Slot</TableHead>
-                      <TableHead>Status</TableHead>
-                      <TableHead className="text-right">Actions</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {appointments.slice(0, 5).map((appt) => (
-                      <TableRow key={appt.id}>
-                        <TableCell className="font-semibold text-slate-900 text-xs">{appt.patientName}</TableCell>
-                        <TableCell className="text-xs text-slate-700 font-medium">
-                          {appt.patientAge ? `${appt.patientAge} yrs` : "—"}
-                        </TableCell>
-                        <TableCell className="text-slate-600 font-mono text-xs">{appt.patientPhone}</TableCell>
-                        <TableCell className="text-xs text-slate-500">{appt.timeSlot}</TableCell>
-                        <TableCell>
-                          <Badge
-                            variant={
-                              appt.status === "COMPLETED"
-                                ? "success"
-                                : appt.status === "PATIENT_NOT_COME"
-                                ? "destructive"
-                                : appt.status === "PENDING"
-                                ? "warning"
-                                : appt.status === "CONFIRMED"
-                                ? "outline"
-                                : "secondary"
-                            }
-                            className="text-[10px]"
-                          >
-                            {appt.status === "PATIENT_NOT_COME" ? "Patient Not Come" : appt.status}
-                          </Badge>
-                        </TableCell>
-                        <TableCell className="text-right space-x-1 whitespace-nowrap">
-                          {appt.status === "CANCELLED" ? (
-                            <span className="text-[11px] text-rose-600 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded font-medium">
-                              Cancelled
-                            </span>
-                          ) : (
-                            <>
-                              {appt.status !== "COMPLETED" && (
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  className="h-7 text-xs text-[#1560aa] hover:bg-blue-50 border-blue-200"
-                                  onClick={() => handleStatusChange(appt.id, "COMPLETED")}
-                                >
-                                  Completed
-                                </Button>
-                              )}
-                              {appt.status !== "PATIENT_NOT_COME" && (
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  className="h-7 text-xs text-amber-700 hover:bg-amber-50"
-                                  onClick={() => handleStatusChange(appt.id, "PATIENT_NOT_COME")}
-                                >
-                                  Not Come
-                                </Button>
-                              )}
-                            </>
-                          )}
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              )}
+            <CardContent className="p-6">
+              <DataTable
+                columns={appointmentColumns}
+                data={appointments}
+                searchPlaceholder="Search patient, ID, phone, slot..."
+                pageSize={5}
+                exportFileName="doctor_recent_consultation_requests"
+                emptyMessage="No appointment requests received yet."
+              />
             </CardContent>
           </Card>
         </div>
@@ -879,7 +812,7 @@ export function HospitalDoctorAdmin({
                   rows={4}
                   value={data.bio || ""}
                   onChange={(e) => setData({ ...data, bio: e.target.value })}
-                  className="w-full rounded-md border border-slate-300 bg-white p-2.5 text-xs text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-[#1a76d1] focus:border-[#1a76d1]"
+                  className="w-full rounded-md border border-slate-300 bg-white p-2.5 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#1a76d1]/25 focus:border-[#1a76d1]"
                   placeholder="Share your clinical background, clinical philosophy, and patient care approach..."
                 />
               </FormField>
@@ -1258,11 +1191,13 @@ export function HospitalDoctorAdmin({
 
       {/* TAB: AI CONTENT & CLINICAL BIO */}
       {activeTab === "ai" && (
-        <div className="max-w-4xl">
+        <div className="max-w-6xl">
           <AIContentPanel
             targetType="HOSPITAL_DOCTOR"
             targetId={data.id}
+            publicSlug={`${parentHospital.organizationSlug}/${data.slug}`}
             practiceName={data.doctorName}
+            doctorIdForReviews={data.id}
             galleryPhotos={parentHospital.galleryPhotos || []}
             isGalleryInherited={true}
             inheritedHospitalName={parentHospital.organizationName}

@@ -15,6 +15,10 @@ import {
   sanitizeAndValidateWebsiteLayoutConfig,
 } from "@/validations/ai";
 import { AuthUserPayload } from "@/types";
+import {
+  resolveDoctorByIdOrSlug,
+  resolveOrganizationByIdOrSlug,
+} from "@/utils/entity-resolver";
 
 function toSafeObjectId(id?: string | null): mongoose.Types.ObjectId | null {
   if (!id || !mongoose.Types.ObjectId.isValid(id)) return null;
@@ -109,16 +113,16 @@ export class AIContentService {
     targetType: string,
     targetId: string | mongoose.Types.ObjectId
   ): Promise<mongoose.Types.ObjectId> {
-    if (mongoose.Types.ObjectId.isValid(targetId)) {
-      return new mongoose.Types.ObjectId(targetId);
+    if (targetId instanceof mongoose.Types.ObjectId || mongoose.Types.ObjectId.isValid(String(targetId))) {
+      return new mongoose.Types.ObjectId(String(targetId));
     }
     const cleanId = String(targetId).trim().toLowerCase();
     if (targetType === AiTargetType.HOSPITAL) {
-      const org = await Organization.findOne({ slug: cleanId });
+      const org = await resolveOrganizationByIdOrSlug(cleanId);
       if (org) return org._id as mongoose.Types.ObjectId;
       throw new Error(`Organization not found with slug: ${targetId}`);
     } else {
-      const doc = await Doctor.findOne({ slug: cleanId });
+      const doc = await resolveDoctorByIdOrSlug(cleanId);
       if (doc) return doc._id as mongoose.Types.ObjectId;
       throw new Error(`Doctor not found with slug: ${targetId}`);
     }

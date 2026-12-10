@@ -139,6 +139,10 @@ export interface EffectiveWebsiteData {
   isTempPreview?: boolean;
   isWebsiteChatbotEnabled?: boolean;
   isAdminChatbotEnabled?: boolean;
+  isFormBookingEnabled?: boolean;
+  isChatbotBookingEnabled?: boolean;
+  isAppointmentTrackingBoxEnabled?: boolean;
+  isChatbotTrackingEnabled?: boolean;
   customDomain?: string;
   customDomainStatus?: "NONE" | "PENDING" | "VERIFIED" | "FAILED";
   customDomainRedirect?: boolean;

@@ -44,7 +44,10 @@ export interface IDoctor extends Document {
   approvedAt?: Date;
   isWebsiteChatbotEnabled?: boolean;
   isAdminChatbotEnabled?: boolean;
+  isFormBookingEnabled?: boolean;
   isChatbotBookingEnabled?: boolean;
+  isAppointmentTrackingBoxEnabled?: boolean;
+  isChatbotTrackingEnabled?: boolean;
   isAiRegenerateEnabled?: boolean;
   status: "ACTIVE" | "INACTIVE";
   deactivatedByRole?: "SUPERADMIN" | "HOSPITAL_ADMIN" | null;
@@ -187,7 +190,19 @@ const DoctorSchema = new Schema<IDoctor>(
       type: Boolean,
       default: true,
     },
+    isFormBookingEnabled: {
+      type: Boolean,
+      default: true,
+    },
     isChatbotBookingEnabled: {
+      type: Boolean,
+      default: true,
+    },
+    isAppointmentTrackingBoxEnabled: {
+      type: Boolean,
+      default: true,
+    },
+    isChatbotTrackingEnabled: {
       type: Boolean,
       default: true,
     },

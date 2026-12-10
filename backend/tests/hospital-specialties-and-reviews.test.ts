@@ -3,6 +3,7 @@ import request from "supertest";
 import { createApp } from "@/app";
 import { AIContent, Review } from "@/models";
 import { geminiService } from "@/services/gemini.service";
+import { WebsiteService } from "@/services/website.service";
 import { clearTestDatabase } from "./setup";
 import { createHospitalFixture, createOnlyDoctorFixture } from "./helpers/fixtures";
 
@@ -150,5 +151,52 @@ describe("Hospital Specialties Sync Lock & Exact-4 AI Reviews", () => {
       .set("Authorization", `Bearer ${docToken}`);
     expect(fourthDelAttempt.status).toBe(400);
     expect(fourthDelAttempt.body.code).toBe("MIN_REVIEWS_REQUIRED");
+  });
+
+  it("prevents concurrent getOrSeedReviews calls from seeding duplicate batches and trims > 9 excess", async () => {
+    const { doctor } = await createOnlyDoctorFixture({
+      slug: "dr-concurrent-seed",
+    });
+
+    // Simulate 6 parallel SSR calls on an empty site
+    await Promise.all(
+      Array.from({ length: 6 }).map(() =>
+        WebsiteService.getOrSeedReviews({
+          doctorId: doctor._id,
+          type: "DOCTOR",
+          doctorName: doctor.doctorName,
+          specialization: doctor.specialization,
+          city: "Surat",
+        })
+      )
+    );
+
+    const seeded = await Review.find({ doctorId: doctor._id });
+    expect(seeded).toHaveLength(4);
+
+    // Insert extra rows directly to simulate legacy >9 overflow and verify self-heal trim to 9
+    await Review.insertMany(
+      Array.from({ length: 8 }).map((_, i) => ({
+        doctorId: doctor._id,
+        patientName: `Overflow Patient ${i + 1}`,
+        rating: 5,
+        comment: "Overflow testimonial",
+        tag: "Verified Patient",
+        isVerified: true,
+        isPublished: true,
+      }))
+    );
+
+    const healed = await WebsiteService.getOrSeedReviews({
+      doctorId: doctor._id,
+      type: "DOCTOR",
+      doctorName: doctor.doctorName,
+      specialization: doctor.specialization,
+      city: "Surat",
+    });
+    expect(healed).toHaveLength(9);
+
+    const remainingCount = await Review.countDocuments({ doctorId: doctor._id });
+    expect(remainingCount).toBe(9);
   });
 });

@@ -5,6 +5,11 @@ import { requireAuthenticatedUser } from "@/middleware/auth";
 import { UserRole, WebsiteType } from "@/types";
 import { logAuditEvent } from "@/services/audit.service";
 import { getBookingWindowDays } from "@/services/appointment-schedule.service";
+import { normalizeTenantSlugs } from "@/utils/slug";
+import {
+  resolveDoctorByIdOrSlug,
+  resolveOrganizationByIdOrSlug,
+} from "@/utils/entity-resolver";
 import {
   AppointmentBookingService,
   inferSlotKeyFromLabel,
@@ -28,7 +33,10 @@ appointmentRouter.get(
       let entityName = "Doctor/Clinic";
 
       if (doctorId && typeof doctorId === "string") {
-        const doc = await Doctor.findById(doctorId).select("doctorName consultationHours weeklyOff").lean();
+        const doc = await resolveDoctorByIdOrSlug(doctorId, undefined, {
+          lean: true,
+          select: "doctorName consultationHours weeklyOff",
+        });
         if (doc) {
           scheduleRaw = doc.consultationHours;
           weeklyOffRaw = doc.weeklyOff;
@@ -37,7 +45,10 @@ appointmentRouter.get(
       }
 
       if (!scheduleRaw && organizationId && typeof organizationId === "string") {
-        const org = await Organization.findById(organizationId).select("name workingHours weeklyOff").lean();
+        const org = await resolveOrganizationByIdOrSlug(organizationId, {
+          lean: true,
+          select: "name workingHours weeklyOff",
+        });
         if (org) {
           scheduleRaw = org.workingHours;
           if (!weeklyOffRaw) weeklyOffRaw = org.weeklyOff;
@@ -73,15 +84,22 @@ appointmentRouter.get(
       let org: any = null;
 
       if (doctorId && typeof doctorId === "string") {
-        doctor = await Doctor.findById(doctorId).lean();
+        doctor = await resolveDoctorByIdOrSlug(
+          doctorId,
+          typeof organizationId === "string" ? organizationId : undefined,
+          { lean: true }
+        );
       } else if (slug && typeof slug === "string") {
-        const cleanSlug = slug.trim().toLowerCase();
-        if (doctorSlug && typeof doctorSlug === "string") {
+        const { slug: cleanSlug, doctorSlug: cleanDocSlug } = normalizeTenantSlugs(
+          slug,
+          typeof doctorSlug === "string" ? doctorSlug : undefined
+        );
+        if (cleanDocSlug) {
           org = await Organization.findOne({ slug: cleanSlug }).lean();
           if (org) {
             doctor = await Doctor.findOne({
               organizationId: org._id,
-              slug: doctorSlug.trim().toLowerCase(),
+              slug: cleanDocSlug,
             }).lean();
           }
         } else {
@@ -95,7 +113,7 @@ appointmentRouter.get(
       }
 
       if (!org && organizationId && typeof organizationId === "string") {
-        org = await Organization.findById(organizationId).lean();
+        org = await resolveOrganizationByIdOrSlug(organizationId, { lean: true });
       }
       if (!doctor && org) {
         doctor = await Doctor.findOne({
@@ -105,7 +123,7 @@ appointmentRouter.get(
         }).lean();
       }
       if (doctor && !org && doctor.organizationId) {
-        org = await Organization.findById(doctor.organizationId).lean();
+        org = await resolveOrganizationByIdOrSlug(doctor.organizationId, { lean: true });
       }
 
       if (!doctor) {
@@ -150,15 +168,18 @@ appointmentRouter.get(
       let doctor: any = null;
 
       if (doctorId && typeof doctorId === "string") {
-        doctor = await Doctor.findById(doctorId).lean();
+        doctor = await resolveDoctorByIdOrSlug(doctorId, undefined, { lean: true });
       } else if (slug && typeof slug === "string") {
-        const cleanSlug = slug.trim().toLowerCase();
-        if (doctorSlug && typeof doctorSlug === "string") {
+        const { slug: cleanSlug, doctorSlug: cleanDocSlug } = normalizeTenantSlugs(
+          slug,
+          typeof doctorSlug === "string" ? doctorSlug : undefined
+        );
+        if (cleanDocSlug) {
           const org = await Organization.findOne({ slug: cleanSlug }).select("_id").lean();
           if (org) {
             doctor = await Doctor.findOne({
               organizationId: org._id,
-              slug: doctorSlug.trim().toLowerCase(),
+              slug: cleanDocSlug,
             }).lean();
           }
         } else {
@@ -214,6 +235,44 @@ appointmentRouter.post(
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const validated = appointmentCreateSchema.parse(req.body);
+      const bookingSource = validated.source || "WEBSITE_FORM";
+
+      // Enforce public website form booking control (Admin panel walk-in booking remains active)
+      if (bookingSource === "WEBSITE_FORM") {
+        if (validated.doctorId) {
+          const doc = await resolveDoctorByIdOrSlug(validated.doctorId, undefined, { lean: true });
+          if (doc && doc.isFormBookingEnabled === false) {
+            res.status(403).json({
+              success: false,
+              error: "Online form booking is currently turned off. Please call or WhatsApp the clinic directly.",
+              code: "FORM_BOOKING_DISABLED",
+            });
+            return;
+          }
+          if (doc?.organizationId) {
+            const parentOrg = await resolveOrganizationByIdOrSlug(doc.organizationId, { lean: true });
+            if (parentOrg && parentOrg.isFormBookingEnabled === false) {
+              res.status(403).json({
+                success: false,
+                error: "Online form booking is currently turned off by the hospital. Please call or WhatsApp directly.",
+                code: "FORM_BOOKING_DISABLED",
+              });
+              return;
+            }
+          }
+        } else if (validated.organizationId) {
+          const org = await resolveOrganizationByIdOrSlug(validated.organizationId, { lean: true });
+          if (org && org.isFormBookingEnabled === false) {
+            res.status(403).json({
+              success: false,
+              error: "Online form booking is currently turned off. Please call or WhatsApp the hospital directly.",
+              code: "FORM_BOOKING_DISABLED",
+            });
+            return;
+          }
+        }
+      }
+
       const booking = await AppointmentBookingService.bookAppointment({
         doctorId: validated.doctorId || null,
         organizationId: validated.organizationId || null,
@@ -224,7 +283,7 @@ appointmentRouter.post(
         appointmentDate: validated.appointmentDate,
         timeSlot: validated.timeSlot,
         notes: validated.notes,
-        source: validated.source || "WEBSITE_FORM",
+        source: bookingSource,
       });
 
       res.status(201).json({
@@ -287,16 +346,10 @@ appointmentRouter.post(
         return;
       }
 
-      let cleanSlug = slug.trim().toLowerCase();
-      let cleanDocSlug = doctorSlug ? String(doctorSlug).trim().toLowerCase() : undefined;
-
-      if (cleanSlug.includes("/")) {
-        const parts = cleanSlug.split("/").filter(Boolean);
-        cleanSlug = parts[0] || cleanSlug;
-        if (!cleanDocSlug && parts[1]) {
-          cleanDocSlug = parts[1];
-        }
-      }
+      const { slug: cleanSlug, doctorSlug: cleanDocSlug } = normalizeTenantSlugs(
+        slug,
+        doctorSlug ? String(doctorSlug) : undefined
+      );
 
       const rawApptId = appointmentId.trim();
       const cleanApptId = rawApptId.toUpperCase();
@@ -322,6 +375,14 @@ appointmentRouter.post(
           res.status(404).json({ success: false, error: "Doctor not found under this hospital", code: "NOT_FOUND" });
           return;
         }
+        if (org.isAppointmentTrackingBoxEnabled === false || doc.isAppointmentTrackingBoxEnabled === false) {
+          res.status(403).json({
+            success: false,
+            error: "Appointment status tracking is currently disabled by the administrator.",
+            code: "TRACKING_BOX_DISABLED",
+          });
+          return;
+        }
 
         appointmentQuery = {
           appointmentId: apptIdCondition,
@@ -338,6 +399,14 @@ appointmentRouter.post(
               res.status(404).json({ success: false, error: "Doctor profile not found", code: "NOT_FOUND" });
               return;
             }
+            if (doc.isAppointmentTrackingBoxEnabled === false) {
+              res.status(403).json({
+                success: false,
+                error: "Appointment status tracking is currently disabled by the administrator.",
+                code: "TRACKING_BOX_DISABLED",
+              });
+              return;
+            }
             appointmentQuery = {
               appointmentId: apptIdCondition,
               doctorId: doc._id,
@@ -347,6 +416,14 @@ appointmentRouter.post(
             const org = await Organization.findById(website.organizationId || website.ownerId);
             if (!org) {
               res.status(404).json({ success: false, error: "Hospital not found", code: "NOT_FOUND" });
+              return;
+            }
+            if (org.isAppointmentTrackingBoxEnabled === false) {
+              res.status(403).json({
+                success: false,
+                error: "Appointment status tracking is currently disabled by the administrator.",
+                code: "TRACKING_BOX_DISABLED",
+              });
               return;
             }
             appointmentQuery = {
@@ -467,16 +544,10 @@ appointmentRouter.post(
         return;
       }
 
-      let cleanSlug = slug.trim().toLowerCase();
-      let cleanDocSlug = doctorSlug ? String(doctorSlug).trim().toLowerCase() : undefined;
-
-      if (cleanSlug.includes("/")) {
-        const parts = cleanSlug.split("/").filter(Boolean);
-        cleanSlug = parts[0] || cleanSlug;
-        if (!cleanDocSlug && parts[1]) {
-          cleanDocSlug = parts[1];
-        }
-      }
+      const { slug: cleanSlug, doctorSlug: cleanDocSlug } = normalizeTenantSlugs(
+        slug,
+        doctorSlug ? String(doctorSlug) : undefined
+      );
 
       const rawApptId = appointmentId.trim();
       const cleanApptId = rawApptId.toUpperCase();
@@ -502,6 +573,14 @@ appointmentRouter.post(
           res.status(404).json({ success: false, error: "Doctor not found under this hospital", code: "NOT_FOUND" });
           return;
         }
+        if (org.isAppointmentTrackingBoxEnabled === false || doc.isAppointmentTrackingBoxEnabled === false) {
+          res.status(403).json({
+            success: false,
+            error: "Appointment status tracking is currently disabled by the administrator.",
+            code: "TRACKING_BOX_DISABLED",
+          });
+          return;
+        }
 
         appointmentQuery = {
           appointmentId: apptIdCondition,
@@ -518,6 +597,14 @@ appointmentRouter.post(
               res.status(404).json({ success: false, error: "Doctor profile not found", code: "NOT_FOUND" });
               return;
             }
+            if (doc.isAppointmentTrackingBoxEnabled === false) {
+              res.status(403).json({
+                success: false,
+                error: "Appointment status tracking is currently disabled by the administrator.",
+                code: "TRACKING_BOX_DISABLED",
+              });
+              return;
+            }
             appointmentQuery = {
               appointmentId: apptIdCondition,
               doctorId: doc._id,
@@ -527,6 +614,14 @@ appointmentRouter.post(
             const org = await Organization.findById(website.organizationId || website.ownerId);
             if (!org) {
               res.status(404).json({ success: false, error: "Hospital not found", code: "NOT_FOUND" });
+              return;
+            }
+            if (org.isAppointmentTrackingBoxEnabled === false) {
+              res.status(403).json({
+                success: false,
+                error: "Appointment status tracking is currently disabled by the administrator.",
+                code: "TRACKING_BOX_DISABLED",
+              });
               return;
             }
             appointmentQuery = {
@@ -772,10 +867,10 @@ appointmentRouter.get(
           return;
         }
         if (requestedDoctorId) {
-          const doc = await Doctor.findOne({
-            _id: requestedDoctorId,
-            organizationId: user.organizationId,
-          }).select("_id");
+          const doc = await resolveDoctorByIdOrSlug(requestedDoctorId, user.organizationId, {
+            lean: true,
+            select: "_id",
+          });
           if (!doc) {
             res.status(403).json({
               success: false,
@@ -843,10 +938,10 @@ appointmentRouter.post(
           res.status(403).json({ success: false, error: "Hospital Doctor ID required", code: "FORBIDDEN" });
           return;
         }
-        const doc = await Doctor.findOne({
-          _id: bodyDoctorId,
-          organizationId: user.organizationId,
-        }).select("_id");
+        const doc = await resolveDoctorByIdOrSlug(bodyDoctorId, user.organizationId, {
+          lean: true,
+          select: "_id",
+        });
         if (!doc) {
           res.status(403).json({
             success: false,

@@ -40,17 +40,31 @@ export function TestimonialsSection({
   const [canScrollLeft, setCanScrollLeft] = React.useState(false);
   const [canScrollRight, setCanScrollRight] = React.useState(false);
   const [activeSlide, setActiveSlide] = React.useState(0);
+  const [visibleCount, setVisibleCount] = React.useState(3);
+
+  const totalSlidePositions = Math.max(1, testimonials.length - visibleCount + 1);
 
   const updateScrollState = React.useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const { scrollLeft, scrollWidth, clientWidth } = el;
-    setCanScrollLeft(scrollLeft > 10);
-    setCanScrollRight(scrollLeft < scrollWidth - clientWidth - 10);
+    const currentVisible = window.innerWidth >= 1024 ? 3 : window.innerWidth >= 640 ? 2 : 1;
+    setVisibleCount(currentVisible);
+    const maxPositions = Math.max(1, testimonials.length - currentVisible + 1);
 
-    const itemWidth = clientWidth / (window.innerWidth >= 1024 ? 3 : window.innerWidth >= 640 ? 2 : 1);
+    const { scrollLeft, scrollWidth, clientWidth } = el;
+    const atStart = scrollLeft <= 10;
+    const atEnd = scrollLeft >= scrollWidth - clientWidth - 10;
+    setCanScrollLeft(!atStart);
+    setCanScrollRight(!atEnd);
+
+    if (atEnd) {
+      setActiveSlide(maxPositions - 1);
+      return;
+    }
+
+    const itemWidth = clientWidth / currentVisible;
     const newIndex = Math.round(scrollLeft / (itemWidth || 1));
-    setActiveSlide(Math.min(testimonials.length - 1, Math.max(0, newIndex)));
+    setActiveSlide(Math.min(maxPositions - 1, Math.max(0, newIndex)));
   }, [testimonials.length]);
 
   React.useEffect(() => {
@@ -76,7 +90,13 @@ export function TestimonialsSection({
   const scrollToIndex = (index: number) => {
     const el = scrollRef.current;
     if (!el) return;
-    const itemWidth = el.clientWidth / (window.innerWidth >= 1024 ? 3 : window.innerWidth >= 640 ? 2 : 1);
+    const currentVisible = window.innerWidth >= 1024 ? 3 : window.innerWidth >= 640 ? 2 : 1;
+    const maxPositions = Math.max(1, testimonials.length - currentVisible + 1);
+    if (index >= maxPositions - 1) {
+      el.scrollTo({ left: el.scrollWidth - el.clientWidth, behavior: "smooth" });
+      return;
+    }
+    const itemWidth = el.clientWidth / currentVisible;
     el.scrollTo({ left: index * itemWidth, behavior: "smooth" });
   };
 
@@ -297,14 +317,14 @@ export function TestimonialsSection({
       </div>
 
         {/* Pagination Dots */}
-        {testimonials.length > 1 && (
+        {totalSlidePositions > 1 && (
           <div className="flex items-center justify-center gap-1.5 mt-4">
-            {testimonials.map((_, i) => (
+            {Array.from({ length: totalSlidePositions }).map((_, i) => (
               <button
                 key={i}
                 type="button"
                 onClick={() => scrollToIndex(i)}
-                aria-label={`Go to review ${i + 1}`}
+                aria-label={`Go to slide ${i + 1}`}
                 className={cn(
                   "h-2 rounded-full transition-all duration-300",
                   activeSlide === i

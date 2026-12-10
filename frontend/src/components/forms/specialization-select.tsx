@@ -100,9 +100,9 @@ export function SpecializationSelect({
       {isOpen && !disabled && (
         <div
           id="specialization-options-list"
-          className="absolute z-[100] mt-1 max-h-72 w-full overflow-auto rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-xl animate-in fade-in-80"
+          className="absolute z-[100] mt-1 flex max-h-72 w-full flex-col overflow-hidden rounded-md border border-border bg-popover text-popover-foreground shadow-xl animate-in fade-in-80"
         >
-          <div className="p-1 sticky top-0 bg-popover z-10 space-y-1">
+          <div className="p-2 border-b border-border bg-popover shrink-0">
             <Input
               type="text"
               placeholder="Search specialty (e.g. Cardiology)..."
@@ -113,7 +113,7 @@ export function SpecializationSelect({
             />
           </div>
 
-          <div className="py-1">
+          <div className="flex-1 overflow-y-auto overflow-x-hidden p-1">
             {/* Quick-add chip if user searched for something not in the list */}
             {!hasExactMatch && query.trim().length > 1 && (
               <div
@@ -150,7 +150,7 @@ export function SpecializationSelect({
           </div>
 
           {/* Bottom Add Other Section (Task 2: hospital form parity) */}
-          <div className="p-2 border-t border-border mt-1 bg-muted/40 rounded-b-md">
+          <div className="p-2 border-t border-border bg-muted/40 shrink-0">
             {!showCustomInput ? (
               <button
                 type="button"

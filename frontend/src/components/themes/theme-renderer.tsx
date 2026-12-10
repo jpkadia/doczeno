@@ -41,8 +41,14 @@ export function ThemeRenderer({ data, initialThemeMode = "dark" }: ThemeRenderer
       <HospitalClassicTheme data={data} />
       {data.isWebsiteChatbotEnabled !== false && (
         <PublicChatbotWidget
-          slug={data.slug}
-          doctorSlug={data.isHospitalChild ? data.slug : undefined}
+          slug={data.isHospitalChild && data.hospitalSlug ? data.hospitalSlug : data.slug}
+          doctorSlug={
+            data.isHospitalChild
+              ? data.slug.includes("/")
+                ? data.slug.split("/").filter(Boolean).pop()
+                : data.slug
+              : undefined
+          }
           parentHospitalSlug={data.isHospitalChild ? data.hospitalSlug : undefined}
           displayName={data.doctorName ? `Dr. ${data.doctorName}` : data.organizationName}
           websiteType={data.websiteType}

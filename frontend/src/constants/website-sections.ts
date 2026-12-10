@@ -118,6 +118,7 @@ export const HOSPITAL_DEFAULT_SECTION_ORDER: readonly ReorderableSectionId[] = [
   "reviews",
   "timings",
   "faqs",
+  "custom",
 ];
 
 export function resolveNormalizedSectionOrder(

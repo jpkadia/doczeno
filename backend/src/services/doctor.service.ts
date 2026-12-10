@@ -1,9 +1,9 @@
-import mongoose from "mongoose";
 import { Doctor, IDoctor, Organization, Website, Media } from "@/models";
 import { logAuditEvent } from "./audit.service";
 import { MediaService } from "./media.service";
 import { AuthUserPayload } from "@/types";
 import { RESERVED_SLUGS } from "@/constants/healthcare";
+import { resolveDoctorByIdOrSlug } from "@/utils/entity-resolver";
 
 export class DoctorService {
   static async createDoctor(
@@ -30,15 +30,11 @@ export class DoctorService {
   }
 
   static async getById(id: string): Promise<IDoctor | null> {
-    if (mongoose.Types.ObjectId.isValid(id)) {
-      const doc = await Doctor.findById(id);
-      if (doc) return doc;
-    }
-    return Doctor.findOne({ slug: id.toLowerCase() });
+    return resolveDoctorByIdOrSlug(id);
   }
 
   static async getBySlug(slug: string): Promise<IDoctor | null> {
-    return Doctor.findOne({ slug: slug.toLowerCase() });
+    return resolveDoctorByIdOrSlug(slug);
   }
 
   static async updateDoctor(
@@ -46,12 +42,10 @@ export class DoctorService {
     updateData: Partial<IDoctor>,
     actor?: AuthUserPayload
   ): Promise<IDoctor | null> {
-    let query: any = { _id: id };
-    if (!mongoose.Types.ObjectId.isValid(id)) {
-      query = { slug: id.toLowerCase() };
-    }
-
-    const existing = await Doctor.findOne(query);
+    const existing = await resolveDoctorByIdOrSlug(
+      id,
+      actor?.role === "HOSPITAL_ADMIN" ? actor.organizationId : undefined
+    );
     if (!existing) return null;
 
     if (updateData.slug && typeof updateData.slug === "string") {

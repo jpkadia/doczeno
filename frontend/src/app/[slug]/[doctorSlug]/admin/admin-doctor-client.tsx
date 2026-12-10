@@ -126,6 +126,8 @@ export function AdminDoctorClient({
     degree: initialWebsite.degree || "",
     specialization: initialWebsite.specialization || "",
     yearsOfExperience: initialWebsite.yearsOfExperience || 0,
+    newCaseFee: initialWebsite.newCaseFee,
+    oldCaseFee: initialWebsite.oldCaseFee,
     whatsApp: initialWebsite.whatsApp || "",
     email: initialWebsite.email || `${doctorSlug}@${orgSlug}.com`,
     phone: initialWebsite.phone || "",
@@ -136,7 +138,7 @@ export function AdminDoctorClient({
     appointmentRequired: initialWebsite.appointmentRequired ?? true,
     status: "ACTIVE",
     inheritedHospitalData: {
-      organizationId: initialWebsite.hospitalSlug || orgSlug,
+      organizationId: initialWebsite.organizationId || initialWebsite.hospitalSlug || orgSlug,
       organizationName: initialWebsite.organizationName || "Hospital",
       organizationSlug: orgSlug,
       organizationType: initialWebsite.organizationType || "HOSPITAL",
@@ -156,9 +158,19 @@ export function AdminDoctorClient({
 
   const handleSave = async (updated: Partial<HospitalDoctorData>) => {
     try {
-      await apiClient.patch(`/doctors/me`, updated);
-    } catch (err) {
-      console.warn("Doctor profile update fallback:", err);
+      const targetDocParam = initialWebsite.doctorId
+        ? `?doctorId=${encodeURIComponent(initialWebsite.doctorId)}`
+        : "";
+      const res = await apiClient.patch<{ success: boolean; message?: string }>(
+        `/doctors/me${targetDocParam}`,
+        updated
+      );
+      if (res?.success) {
+        toast.success(res.message || "Doctor profile updated successfully.");
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Failed to update doctor profile";
+      toast.error(msg);
     }
   };
 

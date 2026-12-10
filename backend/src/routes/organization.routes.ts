@@ -5,9 +5,40 @@ import { organizationCreateSchema, organizationUpdateSchema } from "@/validation
 import { requireAuthenticatedUser } from "@/middleware/auth";
 import { requireRole, requireOrganizationAccess } from "@/middleware/rbac";
 import { UserRole } from "@/types";
-import { Organization, Website, Doctor } from "@/models";
+import { Organization, Website, Doctor, User } from "@/models";
+import { resolveOrganizationByIdOrSlug } from "@/utils/entity-resolver";
 
 export const organizationRouter = Router();
+
+/**
+ * Resolves the target Organization for /me endpoints:
+ * - For HOSPITAL_ADMIN: strictly scoped to their own linked organization (with DB fallback).
+ * - For SUPERADMIN: resolves via explicit organizationId / targetSlug context when managing a tenant admin portal.
+ */
+async function resolveTargetOrganizationForMe(req: Request): Promise<any | null> {
+  const user = req.user!;
+  if (user.role === UserRole.SUPERADMIN) {
+    const rawTarget =
+      (typeof req.query.organizationId === "string" && req.query.organizationId.trim()) ||
+      (typeof req.body?.targetOrganizationId === "string" && req.body.targetOrganizationId.trim()) ||
+      (typeof req.headers["x-tenant-org-id"] === "string" && req.headers["x-tenant-org-id"].trim()) ||
+      (typeof req.query.targetSlug === "string" && req.query.targetSlug.trim()) ||
+      "";
+    if (!rawTarget) return null;
+    return resolveOrganizationByIdOrSlug(rawTarget);
+  }
+
+  if (user.organizationId) {
+    const byToken = await Organization.findById(user.organizationId);
+    if (byToken) return byToken;
+  }
+
+  const dbUser = await User.findById(user.userId).select("organizationId");
+  if (dbUser?.organizationId) {
+    return Organization.findById(dbUser.organizationId);
+  }
+  return null;
+}
 
 /**
  * GET /api/v1/organizations/me
@@ -18,19 +49,13 @@ organizationRouter.get(
   requireAuthenticatedUser,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const user = req.user!;
-      if (!user.organizationId) {
+      const organization = await resolveTargetOrganizationForMe(req);
+      if (!organization) {
         res.status(404).json({
           success: false,
           error: "No organization associated with current user",
           code: "ORGANIZATION_NOT_FOUND",
         });
-        return;
-      }
-
-      const organization = await Organization.findById(user.organizationId);
-      if (!organization) {
-        res.status(404).json({ success: false, error: "Organization not found", code: "NOT_FOUND" });
         return;
       }
 
@@ -65,7 +90,8 @@ organizationRouter.patch(
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const user = req.user!;
-      if (!user.organizationId) {
+      const targetOrg = await resolveTargetOrganizationForMe(req);
+      if (!targetOrg) {
         res.status(404).json({
           success: false,
           error: "No organization associated with current user",
@@ -76,7 +102,7 @@ organizationRouter.patch(
 
       const validated = organizationUpdateSchema.parse(req.body);
       const org = await OrganizationService.updateOrganization(
-        user.organizationId.toString(),
+        targetOrg._id.toString(),
         validated,
         user
       );
@@ -250,7 +276,7 @@ organizationRouter.post(
         return;
       }
 
-      const org = await Organization.findById(req.params.id);
+      const org = await resolveOrganizationByIdOrSlug(req.params.id as string);
       if (!org) {
         res.status(404).json({ success: false, error: "Organization not found", code: "NOT_FOUND" });
         return;
@@ -289,7 +315,7 @@ organizationRouter.delete(
     try {
       const rawDept = (req.params.deptName as string) || "";
       const deptName = decodeURIComponent(rawDept);
-      const org = await Organization.findById(req.params.id);
+      const org = await resolveOrganizationByIdOrSlug(req.params.id as string);
       if (!org) {
         res.status(404).json({ success: false, error: "Organization not found", code: "NOT_FOUND" });
         return;

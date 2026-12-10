@@ -80,7 +80,7 @@ describe("Website Section Order, Visibility Toggles, Doctor Custom Section & Rev
     expect(publicRes.body.data.websiteContent.hiddenSections).toEqual(hidden);
   });
 
-  it("allows text/card Custom Section for Doctors without images and blocks Custom Section on Hospital websites", async () => {
+  it("allows text/card Custom Section for both Doctors and Hospitals without images", async () => {
     const { doctor, token: docToken } = await createOnlyDoctorFixture({
       slug: "dr-custom-sec",
     });
@@ -170,10 +170,32 @@ describe("Website Section Order, Visibility Toggles, Doctor Custom Section & Rev
     expect(publicRes.body.data.websiteContent.customSection.enabled).toBe(true);
     expect(publicRes.body.data.websiteContent.customSection.layout).toBe("highlights");
 
-    // 4. Reject Custom Section enabled on Hospital website
+    // 4. Enable Custom Section on Hospital website & reject images on Hospital too
     const hospGet = await request(app)
       .get(`/api/v1/ai/content/HOSPITAL/${org._id.toString()}`)
       .set("Authorization", `Bearer ${hospToken}`);
+
+    const hospImageRejectRes = await request(app)
+      .post("/api/v1/ai/content/update-live")
+      .set("Authorization", `Bearer ${hospToken}`)
+      .send({
+        targetType: "HOSPITAL",
+        targetId: org._id.toString(),
+        content: {
+          ...hospGet.body.data.publishedContent,
+          sectionOrder: ["services", "doctors", "custom", "facility", "reviews", "timings", "faqs"],
+          customSection: {
+            enabled: true,
+            title: "Hospital Facilities",
+            layout: "narrative",
+            imageUrl: "https://example.com/hosp.jpg",
+            paragraph: "Round-the-clock trauma and ICU care for patients.",
+          },
+        },
+      });
+    expect(hospImageRejectRes.status).toBe(400);
+    expect(hospImageRejectRes.body.error).toContain("Images are not allowed");
+
     const hospCustomRes = await request(app)
       .post("/api/v1/ai/content/update-live")
       .set("Authorization", `Bearer ${hospToken}`)
@@ -182,15 +204,25 @@ describe("Website Section Order, Visibility Toggles, Doctor Custom Section & Rev
         targetId: org._id.toString(),
         content: {
           ...hospGet.body.data.publishedContent,
+          sectionOrder: ["services", "doctors", "custom", "facility", "reviews", "timings", "faqs"],
           customSection: {
             enabled: true,
-            title: "Invalid Hospital Custom",
+            navLabel: "Why Us",
+            badge: "Accreditations",
+            title: "Hospital Quality & Safety Standards",
+            subtitle: "24/7 clinical protocols and patient care.",
             layout: "narrative",
-            paragraph: "Hospitals should not enable doctor custom sections.",
+            paragraph: "Our hospital maintains NABH-aligned hygiene, emergency triage, and compassionate nursing.",
           },
         },
       });
-    expect(hospCustomRes.status).toBe(400);
+    expect(hospCustomRes.status).toBe(200);
+
+    const hospPublicRes = await request(app).get(`/api/v1/websites/effective/${org.slug}`);
+    expect(hospPublicRes.status).toBe(200);
+    expect(hospPublicRes.body.data.websiteContent.customSection.enabled).toBe(true);
+    expect(hospPublicRes.body.data.websiteContent.customSection.navLabel).toBe("Why Us");
+    expect(hospPublicRes.body.data.websiteContent.sectionOrder).toContain("custom");
   });
 
   it("isolates Hospital reviews (scope=hospital) from affiliated doctor reviews and prevents cross-tenant doctor review access", async () => {

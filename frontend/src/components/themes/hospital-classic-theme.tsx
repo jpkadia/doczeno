@@ -196,18 +196,18 @@ export function HospitalClassicTheme({ data }: HospitalClassicThemeProps) {
         return;
       }
 
-      if (diff > 5) {
-        // User is scrolling DOWN -> smoothly slide up and hide
+      if (diff > 4) {
+        // User is scrolling DOWN -> smoothly slide up and hide on desktop
         setIsHeaderVisible(false);
-      } else if (diff < -5) {
+      } else if (diff < -4) {
         // User is scrolling UP -> header MUST be visible immediately
         setIsHeaderVisible(true);
       }
 
-      // Whenever scrolling stops (400ms pause), ALWAYS reliably bring header back smoothly
+      // Whenever scrolling stops (300ms pause), ALWAYS reliably bring header back smoothly
       scrollStopTimerRef.current = setTimeout(() => {
         setIsHeaderVisible(true);
-      }, 400);
+      }, 300);
 
       lastScrollYRef.current = currentScrollY;
     };
@@ -501,11 +501,11 @@ export function HospitalClassicTheme({ data }: HospitalClassicThemeProps) {
   const hiddenSet = React.useMemo(() => new Set<string>(hiddenSections), [hiddenSections]);
 
   const customSection: CustomSectionConfig | null = React.useMemo(() => {
-    if (isDoctor && c.customSection && typeof c.customSection === "object" && c.customSection.enabled) {
+    if (c.customSection && typeof c.customSection === "object" && c.customSection.enabled) {
       return c.customSection as CustomSectionConfig;
     }
     return null;
-  }, [isDoctor, c.customSection]);
+  }, [c.customSection]);
 
   const hasServicesSection = !hiddenSet.has("services");
   const hasDoctorsSection =
@@ -740,13 +740,13 @@ export function HospitalClassicTheme({ data }: HospitalClassicThemeProps) {
         </div>
       )}
 
-      {/* Sticky Main Navigation with Task 2 (Curved bottom corners) & Task 4 (Auto-hide on scroll-down, 500ms stop/scroll-up show) */}
+      {/* Sticky Main Navigation (Desktop >=1033px: slide up on scroll-down, slide down on scroll-stop or scroll-up; Mobile/Tablet with bottom nav stays as-is) */}
       <header
         className={cn(
           "sticky top-0 z-40 backdrop-blur-md border-b transition-all duration-300 ease-in-out shadow-sm rounded-b-2xl sm:rounded-b-3xl",
           isHeaderVisible
             ? "translate-y-0 opacity-100"
-            : "-translate-y-full opacity-0 pointer-events-none"
+            : "min-[1033px]:-translate-y-full min-[1033px]:opacity-0 min-[1033px]:pointer-events-none"
         )}
         style={{
           backgroundColor: isDark ? theme.headerBgDark : theme.headerBgLight,
@@ -864,6 +864,7 @@ export function HospitalClassicTheme({ data }: HospitalClassicThemeProps) {
               selectedTheme={data.selectedTheme}
               doctorDirectory={data.doctorDirectory}
               websiteType={data.websiteType}
+              isFormBookingEnabled={data.isFormBookingEnabled !== false}
             >
               <Button className="bg-[var(--theme-primary)] hover:bg-[var(--theme-primary-hover)] text-white font-bold px-5 sm:px-6 py-2.5 rounded-full shadow-md hover:shadow-lg transition-all">
                 <Calendar className="mr-2 h-4 w-4" />
@@ -1495,6 +1496,7 @@ export function HospitalClassicTheme({ data }: HospitalClassicThemeProps) {
                         consultationHours={data.consultationHours || data.workingHours}
                         weeklyOff={data.weeklyOff}
                         selectedTheme={data.selectedTheme}
+                        isFormBookingEnabled={data.isFormBookingEnabled !== false}
                       >
                         <Button
                           size="sm"
@@ -1549,17 +1551,7 @@ export function HospitalClassicTheme({ data }: HospitalClassicThemeProps) {
                       {(typeof c.facilitiesSubtitle === "string" && c.facilitiesSubtitle) || (typeof c.clinicDescription === "string" && c.clinicDescription) || (isDoctor ? "Sanitized consultation chambers and comfortable patient waiting area." : "Sanitized OPD chambers, treatment rooms, and diagnostic suites.")}
                     </p>
                   </div>
-                  <div
-                    className={cn(
-                      "p-4 rounded-3xl border shadow-sm"
-                    )}
-                    style={{
-                      backgroundColor: isDark ? theme.cardBgDark : "#ffffff",
-                      borderColor: isDark ? theme.cardBorderDark : theme.cardBorderLight,
-                    }}
-                  >
-                    <GalleryLightbox photos={data.galleryPhotos} />
-                  </div>
+                  <GalleryLightbox photos={data.galleryPhotos} />
                 </ScrollReveal>
               </section>
             ) : null;
@@ -1616,7 +1608,15 @@ export function HospitalClassicTheme({ data }: HospitalClassicThemeProps) {
             </div>
           </ScrollReveal>
 
-          <div id="appointment-status" className="grid grid-cols-1 lg:grid-cols-2 gap-8 items-stretch max-w-6xl mx-auto">
+          <div
+            id="appointment-status"
+            className={cn(
+              "grid gap-8 items-stretch mx-auto",
+              data.isAppointmentTrackingBoxEnabled !== false
+                ? "grid-cols-1 lg:grid-cols-2 max-w-6xl"
+                : "grid-cols-1 max-w-3xl"
+            )}
+          >
             {/* Box 1: Timings & Working Hours */}
             <ScrollReveal delay={50} duration={650} className="h-full flex flex-col">
               <div
@@ -1697,7 +1697,8 @@ export function HospitalClassicTheme({ data }: HospitalClassicThemeProps) {
             </div>
             </ScrollReveal>
 
-            {/* Box 2: Track Appointment (Equal height & width) */}
+            {/* Box 2: Track Appointment (Hidden cleanly when disabled by admin) */}
+            {data.isAppointmentTrackingBoxEnabled !== false && (
             <ScrollReveal delay={150} duration={650} className="h-full flex flex-col">
               <div
                 className={cn(
@@ -1723,8 +1724,14 @@ export function HospitalClassicTheme({ data }: HospitalClassicThemeProps) {
                   </h3>
 
                   <AppointmentStatusSection
-                    slug={data.slug}
-                    doctorSlug={data.isHospitalChild ? data.slug : undefined}
+                    slug={data.isHospitalChild && data.hospitalSlug ? data.hospitalSlug : data.slug}
+                    doctorSlug={
+                      data.isHospitalChild
+                        ? data.slug.includes("/")
+                          ? data.slug.split("/").filter(Boolean).pop()
+                          : data.slug
+                        : undefined
+                    }
                     selectedTheme={data.selectedTheme}
                     themeVariant="compact"
                     embedded={true}
@@ -1747,6 +1754,7 @@ export function HospitalClassicTheme({ data }: HospitalClassicThemeProps) {
                     selectedTheme={data.selectedTheme}
                     doctorDirectory={data.doctorDirectory}
                     websiteType={data.websiteType}
+                    isFormBookingEnabled={data.isFormBookingEnabled !== false}
                   >
                     <Button className="bg-[var(--theme-primary)] hover:bg-[var(--theme-primary-hover)] text-white font-bold rounded-full px-5 py-2 text-xs shadow-md">
                       Book Slot
@@ -1755,6 +1763,7 @@ export function HospitalClassicTheme({ data }: HospitalClassicThemeProps) {
                 </div>
               </div>
             </ScrollReveal>
+            )}
           </div>
         </div>
       </section>

@@ -636,29 +636,10 @@ authRouter.get(
         }
       ).catch(() => {});
 
-      const filter: Record<string, any> = {};
-      if (user.role === UserRole.SUPERADMIN) {
-        // Superadmin sees all platform admin logs (optional role filter)
-        if (typeof req.query.role === "string" && req.query.role !== "ALL") {
-          filter.userRole = req.query.role;
-        }
-      } else if (user.role === UserRole.HOSPITAL_ADMIN) {
-        if (user.organizationId) {
-          filter.$or = [
-            { userId: user.userId },
-            { organizationId: user.organizationId, userRole: UserRole.HOSPITAL_ADMIN },
-          ];
-        } else {
-          filter.userId = user.userId;
-        }
-      } else {
-        // ONLY_DOCTOR or HOSPITAL_DOCTOR sees only their own admin logs
-        if (user.doctorProfileId) {
-          filter.$or = [{ userId: user.userId }, { doctorId: user.doctorProfileId }];
-        } else {
-          filter.userId = user.userId;
-        }
-      }
+      // Every admin (Superadmin, Hospital Admin, Only Doctor, Hospital Doctor) sees strictly their own logs only
+      const filter: Record<string, any> = {
+        userId: user.userId,
+      };
 
       const sessions = await AdminSession.find(filter)
         .sort({ loginAt: -1 })
@@ -716,18 +697,10 @@ authRouter.post(
         return;
       }
 
-      // Enforce ownership unless SUPERADMIN
-      if (user.role !== UserRole.SUPERADMIN) {
-        const isOwnUser = session.userId.toString() === user.userId;
-        const isSameHospitalAdmin =
-          user.role === UserRole.HOSPITAL_ADMIN &&
-          user.organizationId &&
-          session.organizationId?.toString() === user.organizationId &&
-          session.userRole === UserRole.HOSPITAL_ADMIN;
-        if (!isOwnUser && !isSameHospitalAdmin) {
-          res.status(403).json({ success: false, error: "Forbidden", code: "FORBIDDEN" });
-          return;
-        }
+      // Enforce strict per-admin ownership across all roles
+      if (session.userId.toString() !== user.userId) {
+        res.status(403).json({ success: false, error: "Forbidden", code: "FORBIDDEN" });
+        return;
       }
 
       if (session.status === "ACTIVE") {

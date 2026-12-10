@@ -277,11 +277,36 @@ chatbotRouter.get(
       let baseFilter: any = { conversationType };
 
       if (user.role === UserRole.SUPERADMIN) {
-        if (req.query.doctorId && mongoose.isValidObjectId(req.query.doctorId)) {
-          baseFilter.doctorId = new mongoose.Types.ObjectId(req.query.doctorId as string);
+        const hasDoctorId =
+          typeof req.query.doctorId === "string" && mongoose.isValidObjectId(req.query.doctorId);
+        const hasOrgId =
+          typeof req.query.organizationId === "string" &&
+          mongoose.isValidObjectId(req.query.organizationId);
+
+        if (!hasDoctorId && !hasOrgId) {
+          res.status(400).json({
+            success: false,
+            error: "doctorId or organizationId is required when querying tenant chat history",
+            code: "TENANT_SCOPE_REQUIRED",
+          });
+          return;
         }
-        if (req.query.organizationId && mongoose.isValidObjectId(req.query.organizationId)) {
-          baseFilter.organizationId = new mongoose.Types.ObjectId(req.query.organizationId as string);
+
+        if (hasDoctorId) {
+          baseFilter.doctorId = new mongoose.Types.ObjectId(req.query.doctorId as string);
+          if (req.query.portalType === "ONLY_DOCTOR") {
+            baseFilter.$or = [{ organizationId: null }, { organizationId: { $exists: false } }];
+          } else if (hasOrgId) {
+            baseFilter.organizationId = new mongoose.Types.ObjectId(req.query.organizationId as string);
+          }
+        } else if (hasOrgId) {
+          const orgId = new mongoose.Types.ObjectId(req.query.organizationId as string);
+          const hospitalDocs = await Doctor.find({ organizationId: orgId }).select("_id").lean();
+          const docIds = hospitalDocs.map((d) => d._id);
+          baseFilter.$or = [
+            { organizationId: orgId },
+            { doctorId: { $in: docIds } },
+          ];
         }
       } else if (user.role === UserRole.ONLY_DOCTOR) {
         if (!user.doctorProfileId) {

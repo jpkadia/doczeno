@@ -42,6 +42,7 @@ interface TestimonialsManagementViewProps {
   portalType: "ONLY_DOCTOR" | "HOSPITAL" | "HOSPITAL_DOCTOR";
   practiceName?: string;
   doctorId?: string;
+  organizationId?: string;
   embedded?: boolean;
 }
 
@@ -56,6 +57,7 @@ export function TestimonialsManagementView({
   portalType,
   practiceName: _practiceName,
   doctorId,
+  organizationId,
   embedded = false,
 }: TestimonialsManagementViewProps) {
   const [testimonials, setTestimonials] = useState<TestimonialData[]>([]);
@@ -82,6 +84,9 @@ export function TestimonialsManagementView({
         params.doctorId = doctorId;
       } else if (portalType === "HOSPITAL") {
         params.scope = "hospital";
+        if (organizationId) {
+          params.organizationId = organizationId;
+        }
       }
 
       const res: any = await apiClient.get("/reviews", { params });
@@ -93,7 +98,7 @@ export function TestimonialsManagementView({
     } finally {
       setLoading(false);
     }
-  }, [doctorId, portalType]);
+  }, [doctorId, organizationId, portalType]);
 
   useEffect(() => {
     fetchTestimonials();
@@ -157,6 +162,8 @@ export function TestimonialsManagementView({
         };
         if (doctorId) {
           payload.doctorId = doctorId;
+        } else if (organizationId) {
+          payload.organizationId = organizationId;
         }
         const res: any = await apiClient.post("/reviews", payload);
         if (res?.success) {

@@ -17,6 +17,8 @@ import {
   ChevronDown,
   ChevronUp,
   MessageSquareText,
+  Save,
+  RotateCcw,
 } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -99,6 +101,8 @@ export function CustomDomainsView({
   const [confirmDeleteTarget, setConfirmDeleteTarget] = React.useState<CustomDomainItem | null>(null);
   const [isRunningHealthCheck, setIsRunningHealthCheck] = React.useState<boolean>(false);
   const [showSetupGuide, setShowSetupGuide] = React.useState<boolean>(true);
+  const [pendingRedirects, setPendingRedirects] = React.useState<Record<string, boolean>>({});
+  const [isSavingRedirects, setIsSavingRedirects] = React.useState<boolean>(false);
 
   const fetchCustomDomains = React.useCallback(async () => {
     setIsLoading(true);
@@ -243,27 +247,43 @@ export function CustomDomainsView({
     }
   };
 
-  const handleToggleRedirect = async (item: CustomDomainItem) => {
-    const nextVal = !item.customDomainRedirect;
-    setDomains((prev) =>
-      prev.map((d) =>
-        d.websiteId === item.websiteId ? { ...d, customDomainRedirect: nextVal } : d
-      )
-    );
+  const handleStageRedirect = (item: CustomDomainItem, nextVal: boolean) => {
+    setPendingRedirects((prev) => {
+      const next = { ...prev };
+      if (nextVal === item.customDomainRedirect) {
+        delete next[item.websiteId];
+      } else {
+        next[item.websiteId] = nextVal;
+      }
+      return next;
+    });
+  };
+
+  const handleSavePendingRedirects = async () => {
+    const entries = Object.entries(pendingRedirects);
+    if (entries.length === 0) return;
+    setIsSavingRedirects(true);
     try {
-      await apiClient.patch(`/superadmin/custom-domains/${item.websiteId}`, {
-        customDomainRedirect: nextVal,
-      });
-      toast.success(
-        `Redirect from doczeno.vercel.app${item.doczenoPath} ${nextVal ? "enabled" : "disabled"}.`
-      );
-    } catch (err: unknown) {
-      setDomains((prev) =>
-        prev.map((d) =>
-          d.websiteId === item.websiteId ? { ...d, customDomainRedirect: item.customDomainRedirect } : d
+      await Promise.all(
+        entries.map(([websiteId, customDomainRedirect]) =>
+          apiClient.patch(`/superadmin/custom-domains/${websiteId}`, {
+            customDomainRedirect,
+          })
         )
       );
-      toast.error(err instanceof Error ? err.message : "Failed to update redirect");
+      setDomains((prev) =>
+        prev.map((d) =>
+          Object.prototype.hasOwnProperty.call(pendingRedirects, d.websiteId)
+            ? { ...d, customDomainRedirect: Boolean(pendingRedirects[d.websiteId]) }
+            : d
+        )
+      );
+      setPendingRedirects({});
+      toast.success(`Saved redirect settings for ${entries.length} domain(s).`);
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Failed to save redirect changes");
+    } finally {
+      setIsSavingRedirects(false);
     }
   };
 
@@ -401,20 +421,31 @@ Step 4: Wait 15-30 minutes after saving and let us know so we can verify DNS & a
         key: "customDomainRedirect",
         header: "Slug Redirect",
         sortable: false,
-        cell: (item) => (
-          <div
-            className="flex items-center gap-1.5"
-            title="When Verified & ON, doczeno.vercel.app/<slug> automatically redirects to the custom domain (auto-disables if domain expires)"
-          >
-            <Switch
-              checked={item.customDomainRedirect}
-              onCheckedChange={() => handleToggleRedirect(item)}
-            />
-            <span className="text-[10px] font-bold text-slate-600 uppercase">
-              {item.customDomainRedirect ? "ON" : "OFF"}
-            </span>
-          </div>
-        ),
+        cell: (item) => {
+          const isDirtyRow = Object.prototype.hasOwnProperty.call(pendingRedirects, item.websiteId);
+          const effectiveRedirect = isDirtyRow
+            ? pendingRedirects[item.websiteId]
+            : item.customDomainRedirect;
+          return (
+            <div
+              className="flex items-center gap-1.5"
+              title="When Verified & ON, doczeno.vercel.app/<slug> automatically redirects to the custom domain. Click Save Redirect Changes after editing."
+            >
+              <Switch
+                checked={effectiveRedirect}
+                onCheckedChange={(checked) => handleStageRedirect(item, checked)}
+              />
+              <span
+                className={cn(
+                  "text-[10px] font-bold uppercase",
+                  isDirtyRow ? "text-amber-600" : "text-slate-600"
+                )}
+              >
+                {effectiveRedirect ? "ON" : "OFF"}
+              </span>
+            </div>
+          );
+        },
       },
       {
         key: "actions",
@@ -459,7 +490,7 @@ Step 4: Wait 15-30 minutes after saving and let us know so we can verify DNS & a
         ),
       },
     ],
-    [verifyingId, removingId]
+    [verifyingId, removingId, pendingRedirects]
   );
 
   const isLimitReached = usedCount >= maxLimit;
@@ -550,6 +581,39 @@ Step 4: Wait 15-30 minutes after saving and let us know so we can verify DNS & a
 
       {/* Connected Domains DataTable */}
       <Card className="bg-white border-slate-200 shadow-xs">
+        {Object.keys(pendingRedirects).length > 0 && (
+          <div className="px-6 py-3 bg-amber-50 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-medium text-amber-800">
+              {Object.keys(pendingRedirects).length} unsaved redirect setting change(s). Click Save to apply.
+            </span>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={isSavingRedirects}
+                onClick={() => setPendingRedirects({})}
+                className="h-8 text-xs gap-1"
+              >
+                <RotateCcw className="h-3.5 w-3.5" /> Discard
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={isSavingRedirects}
+                onClick={handleSavePendingRedirects}
+                className="h-8 text-xs bg-[#1a76d1] hover:bg-[#1560aa] text-white font-semibold gap-1.5"
+              >
+                {isSavingRedirects ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )}
+                Save Redirect Changes ({Object.keys(pendingRedirects).length})
+              </Button>
+            </div>
+          </div>
+        )}
         <CardContent className="p-6">
           <DataTable
             columns={columns}
@@ -728,7 +792,7 @@ Step 4: Wait 15-30 minutes after saving and let us know so we can verify DNS & a
                     <select
                       value={selectedTargetId}
                       onChange={(e) => setSelectedTargetId(e.target.value)}
-                      className="w-full h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs"
+                      className="w-full h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-[#1a76d1]/25 focus:border-[#1a76d1]"
                       required
                     >
                       <option value="">-- Choose Website --</option>

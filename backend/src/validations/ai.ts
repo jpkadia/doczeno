@@ -216,6 +216,7 @@ export const HOSPITAL_REORDERABLE_SECTION_IDS = [
   "reviews",
   "timings",
   "faqs",
+  "custom",
 ] as const;
 
 export const customSectionCardSchema = z.object({
@@ -305,14 +306,6 @@ export function sanitizeAndValidateWebsiteLayoutConfig(
   }
 
   if (content.customSection !== undefined && content.customSection !== null) {
-    if (isHospital) {
-      if (content.customSection?.enabled === true) {
-        throw new Error("Custom sections are only supported on doctor websites.");
-      }
-      delete content.customSection;
-      return;
-    }
-
     const rawCustom = content.customSection;
     if (
       rawCustom &&
@@ -322,7 +315,7 @@ export function sanitizeAndValidateWebsiteLayoutConfig(
         rawCustom.photos !== undefined ||
         rawCustom.media !== undefined)
     ) {
-      throw new Error("Images are not allowed inside the Doctor Custom Section.");
+      throw new Error("Images are not allowed inside the Custom Section.");
     }
 
     const sanitizedInput = {

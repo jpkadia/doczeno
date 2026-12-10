@@ -47,6 +47,9 @@ function getDefaultHospitalFaqs(hospitalName: string): FaqItem[] {
   ];
 }
 
+const MAX_SITE_REVIEWS = 9;
+const inFlightReviewSeedLocks = new Map<string, Promise<void>>();
+
 export class WebsiteService {
   static async createWebsite(
     data: Partial<IWebsite>,
@@ -96,16 +99,31 @@ export class WebsiteService {
     city?: string;
   }): Promise<TestimonialItem[]> {
     try {
+      const scopeKey = params.doctorId
+        ? `doctor:${String(params.doctorId)}`
+        : params.organizationId
+        ? `org:${String(params.organizationId)}`
+        : `anon:${params.type}:${params.doctorName || params.hospitalName || "site"}`;
+
       const query: Record<string, any> = { isPublished: true };
+      const scopeQuery: Record<string, any> = {};
       if (params.doctorId) {
         query.doctorId = params.doctorId;
+        scopeQuery.doctorId = params.doctorId;
       } else if (params.organizationId) {
         query.organizationId = params.organizationId;
         query.$or = [{ doctorId: null }, { doctorId: { $exists: false } }];
+        scopeQuery.organizationId = params.organizationId;
+        scopeQuery.$or = [{ doctorId: null }, { doctorId: { $exists: false } }];
       }
 
-      let docs = await Review.find(query).sort({ createdAt: -1 });
-      if (docs.length === 0) {
+      const seedIfNeeded = async () => {
+        const existingCount =
+          Object.keys(scopeQuery).length > 0
+            ? await Review.countDocuments(scopeQuery)
+            : 0;
+        if (existingCount > 0) return;
+
         const generated = await geminiService.generatePatientTestimonials({
           type: params.type,
           doctorName: params.doctorName,
@@ -116,7 +134,7 @@ export class WebsiteService {
           city: params.city,
         });
 
-        const toInsert = generated.map((g) => ({
+        const toInsert = generated.slice(0, MAX_SITE_REVIEWS).map((g) => ({
           doctorId: params.doctorId || null,
           organizationId: params.organizationId || null,
           patientName: g.patientName,
@@ -127,12 +145,44 @@ export class WebsiteService {
           isPublished: true,
         }));
 
-        try {
-          docs = (await Review.insertMany(toInsert)) as any;
-        } catch {
-          docs = [];
+        if (toInsert.length > 0) {
+          try {
+            await Review.insertMany(toInsert);
+          } catch {
+            // Best-effort seed
+          }
+        }
+      };
+
+      const existing = await Review.find(query).sort({ createdAt: -1, _id: -1 });
+      if (existing.length === 0) {
+        // Prevent parallel SSR/API requests from seeding duplicate testimonial batches
+        let lock = inFlightReviewSeedLocks.get(scopeKey);
+        if (!lock) {
+          lock = seedIfNeeded().finally(() => {
+            if (inFlightReviewSeedLocks.get(scopeKey) === lock) {
+              inFlightReviewSeedLocks.delete(scopeKey);
+            }
+          });
+          inFlightReviewSeedLocks.set(scopeKey, lock);
+        }
+        await lock;
+      }
+
+      // Self-heal if any scope accumulated > 9 reviews due to historical races
+      if (Object.keys(scopeQuery).length > 0) {
+        const allScoped = await Review.find(scopeQuery)
+          .sort({ createdAt: -1, _id: -1 })
+          .select("_id");
+        if (allScoped.length > MAX_SITE_REVIEWS) {
+          const excessIds = allScoped.slice(MAX_SITE_REVIEWS).map((r: any) => r._id);
+          await Review.deleteMany({ _id: { $in: excessIds } });
         }
       }
+
+      const docs = await Review.find(query)
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(MAX_SITE_REVIEWS);
 
       return docs.map((r: any) => ({
         id: r._id.toString(),
@@ -175,6 +225,7 @@ export class WebsiteService {
           isDeactivated: true,
           deactivationMessage: "Your website is temporarily deactivated. Please contact admin.",
           slug: website.slug,
+          organizationId: org._id.toString(),
           organizationName: org.name,
           websiteType: WebsiteType.HOSPITAL_CLINIC,
           selectedTheme: "hospital-classic",
@@ -268,6 +319,10 @@ export class WebsiteService {
         websiteContent: aiContent,
         isWebsiteChatbotEnabled: org.isWebsiteChatbotEnabled !== false,
         isAdminChatbotEnabled: org.isAdminChatbotEnabled !== false,
+        isFormBookingEnabled: org.isFormBookingEnabled !== false,
+        isChatbotBookingEnabled: org.isChatbotBookingEnabled !== false,
+        isAppointmentTrackingBoxEnabled: org.isAppointmentTrackingBoxEnabled !== false,
+        isChatbotTrackingEnabled: org.isChatbotTrackingEnabled !== false,
         customDomain: website.customDomain || undefined,
         customDomainStatus: website.customDomainStatus || "NONE",
         customDomainRedirect: website.customDomainRedirect !== false,
@@ -367,6 +422,7 @@ export class WebsiteService {
           isDeactivated: true,
           deactivationMessage: "Your website is temporarily deactivated. Please contact admin.",
           slug: website.slug,
+          doctorId: doctor._id.toString(),
           doctorName: doctor.doctorName,
           organizationName: doctor.clinicName || doctor.doctorName,
           websiteType: WebsiteType.ONLY_DOCTOR,
@@ -456,6 +512,10 @@ export class WebsiteService {
         websiteContent: aiContent,
         isWebsiteChatbotEnabled: doctor.isWebsiteChatbotEnabled !== false,
         isAdminChatbotEnabled: doctor.isAdminChatbotEnabled !== false,
+        isFormBookingEnabled: doctor.isFormBookingEnabled !== false,
+        isChatbotBookingEnabled: doctor.isChatbotBookingEnabled !== false,
+        isAppointmentTrackingBoxEnabled: doctor.isAppointmentTrackingBoxEnabled !== false,
+        isChatbotTrackingEnabled: doctor.isChatbotTrackingEnabled !== false,
         customDomain: website.customDomain || undefined,
         customDomainStatus: website.customDomainStatus || "NONE",
         customDomainRedirect: website.customDomainRedirect !== false,
@@ -641,6 +701,10 @@ export class WebsiteService {
       websiteContent: aiContent,
       isWebsiteChatbotEnabled: !isTempPreview && doctor.isWebsiteChatbotEnabled !== false && parentOrg.isWebsiteChatbotEnabled !== false,
       isAdminChatbotEnabled: !isTempPreview && doctor.isAdminChatbotEnabled !== false && parentOrg.isAdminChatbotEnabled !== false,
+      isFormBookingEnabled: !isTempPreview && doctor.isFormBookingEnabled !== false && parentOrg.isFormBookingEnabled !== false,
+      isChatbotBookingEnabled: !isTempPreview && doctor.isChatbotBookingEnabled !== false && parentOrg.isChatbotBookingEnabled !== false,
+      isAppointmentTrackingBoxEnabled: !isTempPreview && doctor.isAppointmentTrackingBoxEnabled !== false && parentOrg.isAppointmentTrackingBoxEnabled !== false,
+      isChatbotTrackingEnabled: !isTempPreview && doctor.isChatbotTrackingEnabled !== false && parentOrg.isChatbotTrackingEnabled !== false,
       customDomain: website.customDomain || undefined,
       customDomainStatus: website.customDomainStatus || "NONE",
       customDomainRedirect: website.customDomainRedirect !== false,

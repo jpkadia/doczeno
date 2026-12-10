@@ -209,8 +209,8 @@ export function PhoneInput({
       <div
         className={cn(
           "relative flex items-center rounded-xl border transition-all h-10 shadow-2xs",
-          "focus-within:ring-2 focus-within:ring-[var(--theme-primary,var(--ring))]/30 focus-within:border-[var(--theme-primary,var(--input))]",
-          activeError ? "border-destructive focus-within:ring-destructive/20 focus-within:border-destructive" : "border-[var(--theme-card-border,var(--input))]",
+          "focus-within:ring-2 focus-within:ring-[var(--theme-primary,hsl(var(--ring)/0.25))] focus-within:border-[var(--theme-primary,#1a76d1)]",
+          activeError ? "border-destructive focus-within:ring-destructive/20 focus-within:border-destructive" : "border-[var(--theme-card-border,hsl(var(--input)))]",
           disabled && "opacity-50 pointer-events-none bg-muted"
         )}
         style={{
