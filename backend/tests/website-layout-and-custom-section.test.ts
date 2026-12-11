@@ -232,10 +232,10 @@ describe("Website Section Order, Visibility Toggles, Doctor Custom Section & Rev
     const { org: hospB } = await createHospitalFixture({
       slug: "hosp-review-iso-b",
     });
-    const { doctor: docA } = await createHospitalDoctorFixture(hospA, {
+    const { doctor: docA } = await createHospitalDoctorFixture(hospA._id, hospA.slug, {
       slug: "doc-in-a",
     });
-    const { doctor: docB } = await createHospitalDoctorFixture(hospB, {
+    const { doctor: docB } = await createHospitalDoctorFixture(hospB._id, hospB.slug, {
       slug: "doc-in-b",
     });
 

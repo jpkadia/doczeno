@@ -78,6 +78,7 @@ export async function createHospitalDoctorFixture(
     slug?: string;
     doctorName?: string;
     specialization?: string;
+    email?: string;
   }
 ) {
   const docSlug = params?.slug || `dr-patel-${Math.random().toString(36).slice(2, 6)}`;
@@ -90,7 +91,7 @@ export async function createHospitalDoctorFixture(
     yearsOfExperience: 8,
     newCaseFee: 500,
     oldCaseFee: 300,
-    email: `${docSlug}@hospital.test`,
+    email: params?.email || `${docSlug}@hospital.test`,
     slug: docSlug,
     consultationHours: OPEN_ALL_WEEK_HOURS,
     weeklyOff: "",
@@ -126,6 +127,7 @@ export async function createOnlyDoctorFixture(params?: {
   slug?: string;
   doctorName?: string;
   specialization?: string;
+  email?: string;
 }) {
   const slug = params?.slug || `dr-mehta-${Math.random().toString(36).slice(2, 6)}`;
   const doctor = await Doctor.create({
@@ -139,7 +141,7 @@ export async function createOnlyDoctorFixture(params?: {
     oldCaseFee: 400,
     clinicName: "Mehta Skin Clinic",
     phone: "9876500099",
-    email: `${slug}@clinic.test`,
+    email: params?.email || `${slug}@clinic.test`,
     address: { city: "Surat", state: "Gujarat", pincode: "395001", country: "India" },
     slug,
     consultationHours: OPEN_ALL_WEEK_HOURS,
