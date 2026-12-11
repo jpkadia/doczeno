@@ -18,6 +18,13 @@ export interface RegisterUserInput {
   userAgent?: string;
 }
 
+function createAuthError(message: string, status: number, code: string): Error & { status: number; code: string } {
+  const err = new Error(message) as Error & { status: number; code: string };
+  err.status = status;
+  err.code = code;
+  return err;
+}
+
 export class AuthService {
   static async hashPassword(password: string): Promise<string> {
     // Round 10 is the universal NIST/OWASP production standard: fast (<100ms) and cryptographically robust
@@ -171,9 +178,9 @@ export class AuthService {
     if (!firstCandidate) {
       const inactiveUser = await User.findOne({ email: cleanEmail }).select("_id isActive").lean();
       if (inactiveUser && !inactiveUser.isActive) {
-        throw new Error("This administrator account is inactive. Please contact support.");
+        throw createAuthError("This administrator account is inactive. Please contact support.", 403, "ACCOUNT_INACTIVE");
       }
-      throw new Error("Invalid email or password");
+      throw createAuthError("Invalid email or password", 401, "INVALID_CREDENTIALS");
     }
 
     let user: IUser | null = null;
@@ -198,7 +205,7 @@ export class AuthService {
         ipAddress: meta?.ipAddress,
         userAgent: meta?.userAgent,
       }).catch(() => {});
-      throw new Error("Invalid email or password");
+      throw createAuthError("Invalid email or password", 401, "INVALID_CREDENTIALS");
     }
 
     const sessionId = crypto.randomUUID();
