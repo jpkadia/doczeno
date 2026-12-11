@@ -897,9 +897,9 @@ export function HospitalClassicTheme({ data }: HospitalClassicThemeProps) {
         }}
       >
         <span id="hero" className="sr-only" />
-        <div className="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
-          {/* Left Hero Text with ScrollReveal */}
-          <ScrollReveal className="lg:col-span-7 space-y-6 text-left" delay={50} duration={650}>
+        <div className="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
+          {/* Left Hero Text with ScrollReveal (below photo on mobile/tablet, left on desktop) */}
+          <ScrollReveal className="order-2 lg:order-1 lg:col-span-7 space-y-6 text-left" delay={50} duration={650}>
             <div className="flex flex-wrap items-center gap-2.5">
               <Badge
                 variant="outline"
@@ -976,8 +976,8 @@ export function HospitalClassicTheme({ data }: HospitalClassicThemeProps) {
             </div>
           </ScrollReveal>
 
-          {/* Right Hero Visual Card with ScrollReveal */}
-          <ScrollReveal className="lg:col-span-5 flex justify-center" delay={150} duration={700}>
+          {/* Right Hero Visual Card with ScrollReveal (above text on mobile/tablet, right on desktop) */}
+          <ScrollReveal className="order-1 lg:order-2 lg:col-span-5 flex justify-center" delay={150} duration={700}>
             <div className="relative group mx-auto">
               {/* Outer frame with rotating 50% theme border animation (1:1 square for Doctor, 3:4 vertical for Hospital Building) */}
               <div
