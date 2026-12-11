@@ -6,6 +6,20 @@ interface RateLimitStore {
 }
 
 const memoryStore = new Map<string, RateLimitStore>();
+const CLEANUP_INTERVAL_MS = 60 * 1000;
+
+function pruneExpiredRateLimits(now = Date.now()): void {
+  for (const [key, record] of memoryStore.entries()) {
+    if (now > record.resetTime) {
+      memoryStore.delete(key);
+    }
+  }
+}
+
+const cleanupTimer = setInterval(() => {
+  pruneExpiredRateLimits();
+}, CLEANUP_INTERVAL_MS);
+cleanupTimer.unref();
 
 export function createRateLimiter(options: {
   windowMs: number;
@@ -21,6 +35,10 @@ export function createRateLimiter(options: {
     const ip = req.ip || req.socket.remoteAddress || "anonymous";
     const key = `${req.baseUrl || req.path}:${ip}`;
     const now = Date.now();
+
+    if (memoryStore.size > 1000) {
+      pruneExpiredRateLimits(now);
+    }
 
     const record = memoryStore.get(key);
 

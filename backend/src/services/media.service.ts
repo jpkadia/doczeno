@@ -6,6 +6,7 @@ import { Media, IMedia, Doctor, Organization } from "@/models";
 import { getEnv } from "@/config/env";
 import { MediaAsset, AuthUserPayload } from "@/types";
 import { v2 as cloudinary } from "cloudinary";
+import { AppError } from "@/utils/api-error";
 
 export type MediaCategory = "DOCTOR_PHOTO" | "CLINIC_LOGO" | "LOGO" | "GALLERY" | "DOCUMENT" | "BUILDING_PHOTO";
 
@@ -125,14 +126,14 @@ export class MediaService {
   } {
     const limits = CATEGORY_LIMITS[params.category];
     if (!limits) {
-      throw new Error(`Invalid media category: ${params.category}`);
+      throw new AppError(`Invalid media category: ${params.category}`, 400, "INVALID_MEDIA_CATEGORY");
     }
     if (!limits.allowedMimes.includes(params.mimeType)) {
-      throw new Error(`Disallowed image format: Unsupported MIME type: ${params.mimeType}`);
+      throw new AppError("Unsupported image format. Please upload a JPEG, PNG, or WebP image.", 400, "UNSUPPORTED_IMAGE_FORMAT");
     }
     if (params.fileSize > limits.maxSizeBytes) {
       const maxMb = (limits.maxSizeBytes / (1024 * 1024)).toFixed(0);
-      throw new Error(`File size ${params.fileSize} bytes exceeds the maximum allowed size of ${maxMb} MB`);
+      throw new AppError(`The uploaded image is too large. Maximum allowed size is ${maxMb} MB.`, 400, "FILE_TOO_LARGE");
     }
 
     const expiresAt = Date.now() + 15 * 60 * 1000; // 15 mins
@@ -172,19 +173,19 @@ export class MediaService {
     // Check size limit
     if (params.buffer.length > limits.maxSizeBytes) {
       const maxMb = (limits.maxSizeBytes / (1024 * 1024)).toFixed(0);
-      throw new Error(`File exceeds the maximum allowed size of ${maxMb} MB`);
+      throw new AppError(`The uploaded image is too large. Maximum allowed size is ${maxMb} MB.`, 400, "FILE_TOO_LARGE");
     }
 
     // Binary file signature check (prevent extension spoofing)
     const signatureResult = verifyImageFileSignature(params.buffer);
     if (!signatureResult.valid || !signatureResult.detectedMime) {
-      throw new Error("Invalid image file signature. Only real JPEG, PNG, and WebP files are accepted.");
+      throw new AppError("Invalid image file. Please upload a valid JPEG, PNG, or WebP image.", 400, "INVALID_IMAGE_FILE");
     }
 
     const detectedMime = signatureResult.detectedMime;
 
     if (!limits.allowedMimes.includes(detectedMime)) {
-      throw new Error(`Disallowed image format (${detectedMime})`);
+      throw new AppError("Unsupported image format. Please upload a JPEG, PNG, or WebP image.", 400, "UNSUPPORTED_IMAGE_FORMAT");
     }
 
     // Gallery count limit verification
@@ -194,7 +195,7 @@ export class MediaService {
         category: "GALLERY",
       });
       if (existingCount >= 6) {
-        throw new Error("Maximum of 6 gallery photos reached for this entity");
+        throw new AppError("You can upload up to 6 gallery photos. Please remove an existing photo first.", 400, "GALLERY_LIMIT_REACHED");
       }
     }
 
@@ -298,7 +299,7 @@ export class MediaService {
       record.ownerId.toString() !== actor.doctorProfileId &&
       record.ownerId.toString() !== actor.userId
     ) {
-      throw new Error("Unauthorized to delete this media asset");
+      throw new AppError("You do not have permission to delete this photo.", 403, "FORBIDDEN");
     }
 
     if (process.env.NODE_ENV !== "test" && record.publicId) {
@@ -447,7 +448,7 @@ export class MediaService {
         record.ownerId?.toString() !== actor.doctorProfileId &&
         record.ownerId?.toString() !== actor.userId
       ) {
-        throw new Error("Unauthorized to delete this attached media asset");
+        throw new AppError("You do not have permission to delete this photo.", 403, "FORBIDDEN");
       }
     }
 

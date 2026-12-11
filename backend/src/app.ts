@@ -6,6 +6,7 @@ import morgan from "morgan";
 import { getEnv } from "@/config/env";
 import { authenticate } from "@/middleware/auth";
 import { errorHandler } from "@/middleware/error";
+import { lightweightJsonCompression } from "@/middleware/compression";
 import { apiV1Router } from "@/routes";
 import { CustomDomainService } from "@/services/custom-domain.service";
 
@@ -101,6 +102,7 @@ export function createApp(): Application {
   app.use(express.json({ limit: "10mb" }));
   app.use(express.urlencoded({ extended: true, limit: "10mb" }));
   app.use(cookieParser());
+  app.use(lightweightJsonCompression);
 
   // Request logger (in non-test environments)
   if (env.NODE_ENV !== "test") {

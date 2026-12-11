@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { Otp } from "@/models";
 import { EmailService } from "./email.service";
+import { AppError } from "@/utils/api-error";
 
 export class OtpService {
   /**
@@ -69,18 +70,18 @@ export class OtpService {
     });
 
     if (!record) {
-      throw new Error("Verification code has expired or was not requested. Please request a new code.");
+      throw new AppError("Verification code has expired or was not requested. Please request a new code.", 400, "OTP_EXPIRED");
     }
 
     if (record.attempts >= 5) {
       await Otp.deleteOne({ _id: record._id });
-      throw new Error("Too many incorrect attempts. Please request a new verification code.");
+      throw new AppError("Too many incorrect attempts. Please request a new verification code.", 429, "OTP_ATTEMPTS_EXCEEDED");
     }
 
     if (record.otp !== otpCode) {
       record.attempts += 1;
       await record.save();
-      throw new Error("Incorrect verification code. Please check your email and try again.");
+      throw new AppError("Incorrect verification code. Please check your email and try again.", 400, "OTP_INCORRECT");
     }
 
     // Mark as verified or delete after successful verification

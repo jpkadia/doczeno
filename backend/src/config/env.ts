@@ -7,6 +7,8 @@ dotenv.config({ path: path.resolve(process.cwd(), ".env") });
 dotenv.config({ path: path.resolve(process.cwd(), "backend/.env") });
 dotenv.config({ path: path.resolve(__dirname, "../../.env") });
 
+const DEFAULT_DEV_AUTH_SECRET = "doczeno-secure-default-auth-secret-key-32chars";
+
 const envSchema = z.object({
   PORT: z.coerce.number().default(5000),
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
@@ -16,7 +18,7 @@ const envSchema = z.object({
   AUTH_SECRET: z
     .string()
     .min(16, "AUTH_SECRET must be at least 16 characters")
-    .default("doczeno-secure-default-auth-secret-key-32chars"),
+    .default(DEFAULT_DEV_AUTH_SECRET),
   FRONTEND_URL: z.string().default("http://localhost:3000"),
 
   // Cloudinary credentials
@@ -63,6 +65,16 @@ export function getEnv(): Env {
       .map((issue) => `[${issue.path.join(".")}]: ${issue.message}`)
       .join("; ");
     throw new Error(`[Doczeno Backend Config Error]: ${errorDetails}`);
+  }
+
+  if (
+    result.data.NODE_ENV === "production" &&
+    process.env.VITEST !== "true" &&
+    (!process.env.AUTH_SECRET || result.data.AUTH_SECRET === DEFAULT_DEV_AUTH_SECRET)
+  ) {
+    throw new Error(
+      "[Doczeno Backend Config Error]: AUTH_SECRET must be explicitly set to a secure secret in production."
+    );
   }
 
   if (process.env.NODE_ENV !== "test") {

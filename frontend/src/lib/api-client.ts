@@ -92,6 +92,8 @@ function resolveAdminLoginRedirect(pathname: string, isInactivity: boolean): str
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const REQUEST_TIMEOUT_MS = 25_000;
+
 async function request<T>(
   endpoint: string,
   options: RequestOptions = {},
@@ -146,8 +148,21 @@ async function request<T>(
     config.body = body instanceof FormData ? body : JSON.stringify(body);
   }
 
+  const timeoutController = new AbortController();
+  const externalSignal = customConfig.signal;
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      timeoutController.abort();
+    } else {
+      externalSignal.addEventListener("abort", () => timeoutController.abort(), { once: true });
+    }
+  }
+  const timeoutId = setTimeout(() => timeoutController.abort(), REQUEST_TIMEOUT_MS);
+  config.signal = timeoutController.signal;
+
   try {
     const response = await fetch(url, config);
+    clearTimeout(timeoutId);
 
     // Auto-retry cold start statuses (502 Bad Gateway / 503 Service Unavailable / 504 Gateway Timeout)
     if (
@@ -258,8 +273,17 @@ async function request<T>(
 
     return data;
   } catch (err) {
+    clearTimeout(timeoutId);
     if (err instanceof ApiError) {
       throw err;
+    }
+
+    // Do not retry timed-out or intentionally aborted requests (avoids extra server load)
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new ApiError(
+        "The request took too long to respond. Please check your connection and try again.",
+        408
+      );
     }
 
     // Auto-retry network failures caused by Render cold start wake-up

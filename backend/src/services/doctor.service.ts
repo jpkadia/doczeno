@@ -4,6 +4,7 @@ import { MediaService } from "./media.service";
 import { AuthUserPayload } from "@/types";
 import { RESERVED_SLUGS } from "@/constants/healthcare";
 import { resolveDoctorByIdOrSlug } from "@/utils/entity-resolver";
+import { AppError } from "@/utils/api-error";
 
 export class DoctorService {
   static async createDoctor(
@@ -52,10 +53,10 @@ export class DoctorService {
       const newSlug = updateData.slug.trim().toLowerCase().replace(/^-+|-+$/g, "");
       if (newSlug !== existing.slug) {
         if (newSlug.length < 2 || newSlug.length > 60 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(newSlug)) {
-          throw new Error("Invalid slug format. Must be 2-60 lowercase alphanumeric characters and single hyphens.");
+          throw new AppError("Website link must be 2–60 lowercase letters, numbers, or single hyphens.", 400, "INVALID_SLUG");
         }
         if (RESERVED_SLUGS.includes(newSlug as any)) {
-          throw new Error("This URL identifier is reserved and cannot be used.");
+          throw new AppError("This website link is reserved. Please choose another link.", 400, "RESERVED_SLUG");
         }
 
         if (existing.organizationId) {
@@ -66,7 +67,7 @@ export class DoctorService {
             _id: { $ne: existing._id },
           });
           if (duplicate) {
-            throw new Error("This doctor URL slug is already taken in this hospital.");
+            throw new AppError("This doctor website link is already used in this hospital.", 409, "SLUG_TAKEN");
           }
 
           const parentOrg = await Organization.findById(existing.organizationId);
@@ -86,7 +87,7 @@ export class DoctorService {
             Doctor.findOne({ organizationId: null, slug: newSlug, _id: { $ne: existing._id } }),
           ]);
           if (existingOrg || existingWebsite || existingDoc) {
-            throw new Error("This website URL slug is already taken. Please choose another.");
+            throw new AppError("This website link is already taken. Please choose another link.", 409, "SLUG_TAKEN");
           }
 
           updateData.slug = newSlug;

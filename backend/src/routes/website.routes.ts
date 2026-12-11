@@ -27,6 +27,7 @@ websiteRouter.get(
         });
         return;
       }
+      res.setHeader("Cache-Control", "public, max-age=15, stale-while-revalidate=45");
       res.status(200).json({ success: true, data });
     } catch (error) {
       next(error);
@@ -55,6 +56,7 @@ websiteRouter.get(
         });
         return;
       }
+      res.setHeader("Cache-Control", "public, max-age=15, stale-while-revalidate=45");
       res.status(200).json({ success: true, data });
     } catch (error) {
       next(error);
@@ -71,6 +73,7 @@ websiteRouter.get(
     try {
       const domain = typeof req.query.domain === "string" ? req.query.domain : "";
       const resolved = await CustomDomainService.resolveDomainTarget(domain);
+      res.setHeader("Cache-Control", "public, max-age=30, stale-while-revalidate=60");
       res.status(200).json({ success: true, data: resolved });
     } catch (error) {
       next(error);

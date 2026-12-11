@@ -4,6 +4,7 @@ import { MediaService } from "./media.service";
 import { aiContentService, resolveOrganizationSpecialties } from "./ai-content.service";
 import { AuthUserPayload } from "@/types";
 import { RESERVED_SLUGS } from "@/constants/healthcare";
+import { AppError } from "@/utils/api-error";
 
 export class OrganizationService {
   static async createOrganization(
@@ -55,7 +56,7 @@ export class OrganizationService {
 
     if (incomingSpecs !== null) {
       if (incomingSpecs.length === 0) {
-        throw new Error("At least 1 medical specialty / department is required for a hospital or clinic.");
+        throw new AppError("Please select at least 1 medical specialty or department.", 400, "SPECIALTY_REQUIRED");
       }
       updateData.specialties = incomingSpecs;
       updateData.departments = incomingSpecs;
@@ -65,10 +66,10 @@ export class OrganizationService {
       const newSlug = updateData.slug.trim().toLowerCase().replace(/^-+|-+$/g, "");
       if (newSlug !== existingOrg.slug) {
         if (newSlug.length < 2 || newSlug.length > 60 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(newSlug)) {
-          throw new Error("Invalid slug format. Must be 2-60 lowercase alphanumeric characters and single hyphens.");
+          throw new AppError("Website link must be 2–60 lowercase letters, numbers, or single hyphens.", 400, "INVALID_SLUG");
         }
         if (RESERVED_SLUGS.includes(newSlug as any)) {
-          throw new Error("This URL identifier is reserved and cannot be used.");
+          throw new AppError("This website link is reserved. Please choose another link.", 400, "RESERVED_SLUG");
         }
 
         const [existingOtherOrg, existingWebsite, existingDoc] = await Promise.all([
@@ -78,7 +79,7 @@ export class OrganizationService {
         ]);
 
         if (existingOtherOrg || existingWebsite || existingDoc) {
-          throw new Error("This website URL slug is already taken. Please choose another.");
+          throw new AppError("This website link is already taken. Please choose another link.", 409, "SLUG_TAKEN");
         }
 
         updateData.slug = newSlug;

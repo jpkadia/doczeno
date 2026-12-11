@@ -2,6 +2,7 @@ import dns from "dns/promises";
 import { Website, IWebsite, Organization, Doctor } from "@/models";
 import { getEnv } from "@/config/env";
 import { WebsiteType } from "@/types";
+import { AppError } from "@/utils/api-error";
 
 export const MAX_CUSTOM_DOMAINS = 50; // Strict Vercel Hobby Free Plan cap
 
@@ -72,17 +73,17 @@ export function normalizeDomainInput(raw: string): string {
   clean = clean.replace(/\.+$/, "");
 
   if (!clean || clean.length > 253 || !DOMAIN_REGEX.test(clean)) {
-    throw new Error("Please enter a valid domain name (e.g., parthkadiya.com or clinic.example.com).");
+    throw new AppError("Please enter a valid domain name (e.g., parthkadiya.com or clinic.example.com).", 400, "INVALID_DOMAIN");
   }
 
   for (const suffix of BLOCKED_SUFFIXES) {
     if (clean === suffix.slice(1) || clean.endsWith(suffix)) {
-      throw new Error(`Platform/local domain (${clean}) cannot be used as a custom domain.`);
+      throw new AppError(`Platform or local domain (${clean}) cannot be used as a custom domain.`, 400, "RESTRICTED_DOMAIN");
     }
   }
 
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(clean)) {
-    throw new Error("IP addresses cannot be used as a custom domain.");
+    throw new AppError("IP addresses cannot be used as a custom domain.", 400, "INVALID_DOMAIN");
   }
 
   return clean;
@@ -250,7 +251,7 @@ export class CustomDomainService {
       _id: { $ne: params.website._id },
     }).select("_id slug");
     if (duplicate) {
-      throw new Error(`Domain "${domain}" is already linked to another website (${duplicate.slug}).`);
+      throw new AppError(`Domain "${domain}" is already linked to another website (${duplicate.slug}).`, 409, "DOMAIN_ALREADY_LINKED");
     }
 
     // Also check www/non-www conflict across other websites
@@ -260,7 +261,7 @@ export class CustomDomainService {
       _id: { $ne: params.website._id },
     }).select("_id slug");
     if (altDuplicate) {
-      throw new Error(`Domain variant "${altDomain}" is already linked to another website.`);
+      throw new AppError(`Domain variant "${altDomain}" is already linked to another website.`, 409, "DOMAIN_ALREADY_LINKED");
     }
 
     const isReplacingExisting = Boolean(params.website.customDomain && params.website.customDomain.trim());
@@ -415,7 +416,7 @@ export class CustomDomainService {
     message: string;
   }> {
     if (!website.customDomain) {
-      throw new Error("No custom domain configured for this website.");
+      throw new AppError("No custom domain configured for this website.", 404, "CUSTOM_DOMAIN_NOT_FOUND");
     }
 
     const domain = website.customDomain.toLowerCase();

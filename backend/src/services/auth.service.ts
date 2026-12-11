@@ -6,6 +6,7 @@ import { getEnv } from "@/config/env";
 import { UserRole, AuthUserPayload } from "@/types";
 import { logAuditEvent } from "./audit.service";
 import { parseUserAgent } from "@/utils/client-info";
+import { AppError } from "@/utils/api-error";
 
 export interface RegisterUserInput {
   email: string;
@@ -23,6 +24,55 @@ function createAuthError(message: string, status: number, code: string): Error &
   err.status = status;
   err.code = code;
   return err;
+}
+
+const MAX_FAILED_LOGIN_ATTEMPTS = 5;
+const LOGIN_LOCKOUT_MS = 15 * 60 * 1000;
+
+interface LoginAttemptRecord {
+  count: number;
+  firstAttemptAt: number;
+  lockedUntil?: number;
+}
+
+const loginAttemptTracker = new Map<string, LoginAttemptRecord>();
+
+export function clearLoginAttemptTracker(): void {
+  loginAttemptTracker.clear();
+}
+
+function assertNotLoginLocked(email: string): void {
+  const record = loginAttemptTracker.get(email);
+  if (!record) return;
+  const now = Date.now();
+  if (record.lockedUntil && now < record.lockedUntil) {
+    throw createAuthError(
+      "Too many failed login attempts. Please try again in 15 minutes or reset your password.",
+      429,
+      "LOGIN_RATE_LIMITED"
+    );
+  }
+  if (now - record.firstAttemptAt > LOGIN_LOCKOUT_MS) {
+    loginAttemptTracker.delete(email);
+  }
+}
+
+function recordFailedLoginAttempt(email: string): void {
+  const now = Date.now();
+  const existing = loginAttemptTracker.get(email);
+  if (!existing || now - existing.firstAttemptAt > LOGIN_LOCKOUT_MS) {
+    loginAttemptTracker.set(email, { count: 1, firstAttemptAt: now });
+    return;
+  }
+  existing.count += 1;
+  if (existing.count >= MAX_FAILED_LOGIN_ATTEMPTS) {
+    existing.lockedUntil = now + LOGIN_LOCKOUT_MS;
+    throw createAuthError(
+      "Too many failed login attempts. Please try again in 15 minutes or reset your password.",
+      429,
+      "LOGIN_RATE_LIMITED"
+    );
+  }
 }
 
 export class AuthService {
@@ -56,7 +106,7 @@ export class AuthService {
   static async register(input: RegisterUserInput): Promise<{ user: IUser; token: string }> {
     const existing = await User.findOne({ email: input.email.toLowerCase() });
     if (existing) {
-      throw new Error("User with this email already exists");
+      throw new AppError("This email address is already registered. Please use a different email or sign in.", 409, "EMAIL_ALREADY_EXISTS");
     }
 
     const passwordHash = await this.hashPassword(input.password);
@@ -100,6 +150,7 @@ export class AuthService {
     }
   ): Promise<{ user: IUser; token: string; sessionId: string }> {
     const cleanEmail = email.toLowerCase().trim();
+    assertNotLoginLocked(cleanEmail);
     let candidatesToTest: IUser[] = [];
 
     // 1. If targetSlug is specified, strictly isolate and resolve candidates for this specific portal
@@ -180,6 +231,7 @@ export class AuthService {
       if (inactiveUser && !inactiveUser.isActive) {
         throw createAuthError("This administrator account is inactive. Please contact support.", 403, "ACCOUNT_INACTIVE");
       }
+      recordFailedLoginAttempt(cleanEmail);
       throw createAuthError("Invalid email or password", 401, "INVALID_CREDENTIALS");
     }
 
@@ -205,8 +257,11 @@ export class AuthService {
         ipAddress: meta?.ipAddress,
         userAgent: meta?.userAgent,
       }).catch(() => {});
+      recordFailedLoginAttempt(cleanEmail);
       throw createAuthError("Invalid email or password", 401, "INVALID_CREDENTIALS");
     }
+
+    loginAttemptTracker.delete(cleanEmail);
 
     const sessionId = crypto.randomUUID();
     const now = new Date();
