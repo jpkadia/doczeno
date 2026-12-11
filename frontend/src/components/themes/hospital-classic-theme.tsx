@@ -564,13 +564,6 @@ export function HospitalClassicTheme({ data }: HospitalClassicThemeProps) {
       timings: hasTimingsSection
         ? { id: "timings", label: "Timings", icon: Clock }
         : undefined,
-      custom: hasCustomSection
-        ? {
-            id: "custom-section",
-            label: customSection?.navLabel?.trim() || "Highlights",
-            icon: Sparkles,
-          }
-        : undefined,
     };
 
     const orderedMiddleNav = sectionOrder
@@ -593,8 +586,6 @@ export function HospitalClassicTheme({ data }: HospitalClassicThemeProps) {
     hasServicesSection,
     hasReviewsSection,
     hasTimingsSection,
-    hasCustomSection,
-    customSection?.navLabel,
   ]);
 
   const navIds = React.useMemo(() => navItems.map((item) => item.id), [navItems]);
