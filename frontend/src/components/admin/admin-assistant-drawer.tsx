@@ -105,32 +105,8 @@ export function AdminAssistantDrawer({
     timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
   };
 
-  const [messages, setMessages] = React.useState<AdminAssistantMessage[]>(() => {
-    if (typeof window !== "undefined") {
-      const storedSession = window.sessionStorage.getItem("dz_admin_copilot_session");
-      if (storedSession) {
-        const cached = window.sessionStorage.getItem(`dz_admin_copilot_messages_${storedSession}`);
-        if (cached) {
-          try {
-            const parsed = JSON.parse(cached);
-            if (Array.isArray(parsed) && parsed.length > 0) {
-              return parsed;
-            }
-          } catch {
-            // ignore cache parse error
-          }
-        }
-      }
-    }
-    return [defaultGreeting];
-  });
-
-  // Synchronize messages with sessionStorage whenever they change
-  React.useEffect(() => {
-    if (typeof window !== "undefined" && sessionId) {
-      window.sessionStorage.setItem(`dz_admin_copilot_messages_${sessionId}`, JSON.stringify(messages));
-    }
-  }, [messages, sessionId]);
+  // Only authenticated, user-scoped history may rehydrate admin messages.
+  const [messages, setMessages] = React.useState<AdminAssistantMessage[]>([defaultGreeting]);
 
   // Rehydrate previous turns from backend on mount if page was refreshed
   React.useEffect(() => {
@@ -154,9 +130,7 @@ export function AdminAssistantDrawer({
           }));
 
           setMessages(loaded);
-          if (typeof window !== "undefined") {
-            window.sessionStorage.setItem(`dz_admin_copilot_messages_${sessionId}`, JSON.stringify(loaded));
-          }
+
         }
       } catch {
         // Fallback to cached or initial state
@@ -182,7 +156,6 @@ export function AdminAssistantDrawer({
     };
     if (typeof window !== "undefined") {
       window.sessionStorage.setItem("dz_admin_copilot_session", newSessionId);
-      window.sessionStorage.setItem(`dz_admin_copilot_messages_${newSessionId}`, JSON.stringify([newGreeting]));
     }
     setMessages([newGreeting]);
     setPendingAction(null);

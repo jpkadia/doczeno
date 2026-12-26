@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from "express";
+import { getRateLimitIp } from "@/utils/client-info";
 
 interface RateLimitStore {
   count: number;
@@ -32,7 +33,7 @@ export function createRateLimiter(options: {
       return next();
     }
 
-    const ip = req.ip || req.socket.remoteAddress || "anonymous";
+    const ip = getRateLimitIp(req) || "anonymous";
     const key = `${req.baseUrl || req.path}:${ip}`;
     const now = Date.now();
 

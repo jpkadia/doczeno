@@ -124,7 +124,7 @@ describe("Strict Time-Slot Capacity Locking, Token Assignment & Live OPD Queue",
 
     // 3. Hospital AI Chatbot attempt for same slot must hit SLOT_FULL instead of bypassing!
     clearChatbotRateLimitState();
-    await request(app).post("/api/v1/chatbot/public/message").send({
+    const chatRes = await request(app).post("/api/v1/chatbot/public/message").send({
       slug: org.slug,
       sessionId: "hosp-chat-full-1",
       message: `I have heart pain, name is Rahul Verma, age 45, phone 9833333333, date ${todayStr}, time 10:00 AM - 01:00 PM`,
@@ -138,7 +138,7 @@ describe("Strict Time-Slot Capacity Locking, Token Assignment & Live OPD Queue",
 
     expect(chatConfirmRes.status).toBe(200);
     expect(chatConfirmRes.body.isAppointmentBooked).toBeFalsy();
-    expect(chatConfirmRes.body.response.toLowerCase()).toContain("full");
+    expect(chatRes.body.response.toLowerCase()).toContain("full");
     expect(await Appointment.countDocuments({ doctorId: hospDoc._id })).toBe(2);
   });
 
@@ -225,6 +225,7 @@ describe("Strict Time-Slot Capacity Locking, Token Assignment & Live OPD Queue",
       .post("/api/v1/appointments/check-status")
       .send({
         appointmentId: fourthBooked.body.data.appointmentId,
+        phone: "9876543204",
         slug: org.slug,
         doctorSlug: doc.slug,
       });

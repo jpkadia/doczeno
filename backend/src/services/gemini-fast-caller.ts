@@ -32,7 +32,7 @@ export function getOrderedCandidateModels(primaryModel?: string): string[] {
     }
   }
 
-  return healthy.length > 0 ? [...healthy, ...cooledDown] : baseList;
+  return healthy.length ? healthy : cooledDown.slice(0, 1);
 }
 
 export function markModelUnhealthy(modelName: string, statusCode?: number): void {
@@ -58,6 +58,7 @@ export async function generateContentBounded(params: {
   timeoutMs?: number;
 }) {
   const timeoutMs = params.timeoutMs ?? 10000;
+  const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
 
   const timeoutPromise = new Promise<never>((_resolve, reject) => {
@@ -66,6 +67,7 @@ export async function generateContentBounded(params: {
       err.status = 408;
       err.code = "GEMINI_TIMEOUT";
       reject(err);
+      controller.abort();
     }, timeoutMs);
   });
 
@@ -74,7 +76,7 @@ export async function generateContentBounded(params: {
       params.client.models.generateContent({
         model: params.model,
         contents: params.contents,
-        config: params.config,
+        config: { ...params.config, abortSignal: controller.signal },
       }),
       timeoutPromise,
     ]);

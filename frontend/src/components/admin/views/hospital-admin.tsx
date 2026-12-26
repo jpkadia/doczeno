@@ -650,7 +650,7 @@ export function HospitalAdmin({
         header: "Age",
         cell: (appt) => (
           <span className="text-xs text-slate-700 font-medium">
-            {appt.patientAge ? `${appt.patientAge} yrs` : "—"}
+            {appt.patientAge === 0 ? "Under 1 yr" : appt.patientAge ? `${appt.patientAge} yrs` : "—"}
           </span>
         ),
       },

@@ -66,12 +66,12 @@ describe("Public Chatbot Booking Kill-Switch & Read-Only Admin Copilot", () => {
       .send({
         slug: website.slug,
         sessionId: "sess-booking-off-2",
-        message: `check status for ${bookedId}`,
+        message: `check status for ${bookedId}, mobile 1234`,
       });
 
     expect(statusRes.status).toBe(200);
     expect(statusRes.body.response).toContain(bookedId);
-    expect(statusRes.body.response).toContain("Status Check Patient");
+    expect(statusRes.body.response).toContain("Patient: S••• C••• P•••");
     expect(statusRes.body.response).not.toContain("9876501234");
 
     // 3. Informational FAQ (fees/timings) STILL works
@@ -206,6 +206,7 @@ describe("Public Chatbot Booking Kill-Switch & Read-Only Admin Copilot", () => {
 
     const statusRes = await request(app).post("/api/v1/appointments/check-status").send({
       appointmentId: bookRes.body.data.appointmentId,
+      phone: "3210",
       slug: "zydus",
       doctorSlug: "zydus/dr-parth-kadiya",
     });
@@ -267,7 +268,7 @@ describe("Public Chatbot Booking Kill-Switch & Read-Only Admin Copilot", () => {
     expect(publicBookBlocked.status).toBe(403);
     expect(publicBookBlocked.body.code).toBe("FORM_BOOKING_DISABLED");
 
-    const adminBookOk = await request(app).post("/api/v1/appointments").send({
+    const adminBookOk = await request(app).post("/api/v1/appointments").set("Authorization", `Bearer ${superToken}`).send({
       doctorId: doctor._id.toString(),
       patientName: "Walkin Patient",
       patientAge: 29,

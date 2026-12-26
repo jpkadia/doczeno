@@ -37,7 +37,7 @@ describe("Hospital & Hospital-Doctor Slug/ObjectId Resolution + Strict Per-Messa
     const todayStr = getTodayIstDateStr();
 
     // 1. Repro from screenshot: POST /api/v1/appointments called with organizationId = "zydus" (slug string)
-    const bookWithOrgSlug = await request(app).post("/api/v1/appointments").send({
+    const bookWithOrgSlug = await request(app).post("/api/v1/appointments").set("Authorization", `Bearer ${hospToken}`).send({
       doctorId: doctor._id.toString(),
       organizationId: "zydus",
       patientName: "Ramesh Walkin",
@@ -120,6 +120,7 @@ describe("Hospital & Hospital-Doctor Slug/ObjectId Resolution + Strict Per-Messa
     expect(detectLanguage("I get a skin rash when going in the sun")).toBe("ENGLISH");
     expect(detectLanguage("My knee hurts on the yoga mat")).toBe("ENGLISH");
     expect(detectLanguage("Haan")).toBe("HINGLISH");
+    expect(detectLanguage("is appointment ko cancel kar do")).toBe("HINGLISH");
     expect(detectLanguage("Haan confirm kardo")).toBe("HINGLISH");
     expect(detectLanguage("Tamne kyare malvu chhe?")).toBe("GUJLISH");
 

@@ -1,8 +1,10 @@
+import { getRateLimitIp } from "@/utils/client-info";
 import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { requireAuthenticatedUser } from "@/middleware/auth";
 import {
   publicChatbotRateLimiter,
+  publicHistoryRateLimiter,
   adminAssistantRateLimiter,
 } from "@/middleware/chatbot-rate-limit";
 import { publicChatbotService } from "@/services/public-chatbot.service";
@@ -13,12 +15,17 @@ import { ChatbotConversation, Doctor } from "@/models";
 import { UserRole } from "@/types";
 
 export const chatbotRouter = Router();
+chatbotRouter.use((_req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  next();
+});
 
 const publicMessageSchema = z.object({
   slug: z.string().min(1, "Website slug is required"),
   doctorSlug: z.string().optional(),
-  sessionId: z.string().min(1, "Session ID is required"),
-  message: z.string().min(1, "Message is required").max(500, "Message cannot exceed 500 characters"),
+  sessionId: z.string().trim().min(1, "Session ID is required").max(160),
+  confirmationId: z.string().regex(/^[a-f0-9]{24}$/).nullable().optional(),
+  message: z.string().trim().min(1, "Message is required").max(500, "Message cannot exceed 500 characters"),
 });
 
 const adminMessageSchema = z.object({
@@ -51,8 +58,10 @@ chatbotRouter.post(
       const result = await publicChatbotService.handlePublicMessage({
         slug,
         doctorSlug,
+        confirmationId: parsed.data.confirmationId,
         sessionId,
         message,
+        ip: getRateLimitIp(req),
       });
 
       res.status(200).json({
@@ -61,12 +70,14 @@ chatbotRouter.post(
         data: result,
       });
     } catch (err: any) {
-      const status = err?.status || 500;
+      const status = err?.name === "DocumentNotFoundError" || err?.name === "VersionError" ? 409 : err?.status || 500;
+      const message = status === 409 ? "Chat changed. Please refresh and review the latest details."
+        : status >= 500 ? "Unable to process this message. Please refresh and try again." : err.message;
       res.status(status).json({
         success: false,
-        message: err?.message || "Failed to process chat message",
-        error: err?.message || "Failed to process chat message",
-        code: "CHATBOT_ERROR",
+        message,
+        error: message,
+        code: status < 500 ? err?.code || "CHATBOT_ERROR" : "CHATBOT_ERROR",
       });
     }
   }
@@ -78,15 +89,16 @@ chatbotRouter.post(
  */
 chatbotRouter.get(
   "/public/history/:sessionId",
+  publicHistoryRateLimiter,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { sessionId } = req.params;
-      const conversation = await ChatbotConversation.findOne({
-        sessionId,
-        conversationType: "PUBLIC",
-      })
-        .select("messages createdAt updatedAt")
-        .lean();
+      const scope = publicMessageSchema.pick({ slug: true, doctorSlug: true }).safeParse(req.query);
+      if (!scope.success) {
+        res.status(400).json({ success: false, code: "TENANT_SCOPE_REQUIRED" });
+        return;
+      }
+      const conversation = await publicChatbotService.getPublicHistory(scope.data.slug, scope.data.doctorSlug, String(sessionId));
 
       res.status(200).json({
         success: true,
@@ -155,6 +167,9 @@ chatbotRouter.get(
       const conversation = await ChatbotConversation.findOne({
         sessionId,
         conversationType: "ADMIN",
+        userId: req.user!.userId,
+        organizationId: req.user!.organizationId || null,
+        doctorId: req.user!.doctorProfileId || null,
       })
         .select("messages pendingAction createdAt updatedAt")
         .lean();
@@ -179,7 +194,8 @@ chatbotRouter.post(
   async (req: Request, res: Response, _next: NextFunction) => {
     try {
       const { targetType, targetId } = req.body;
-      if (!targetType || !targetId) {
+      if (!["ONLY_DOCTOR", "HOSPITAL_DOCTOR", "HOSPITAL"].includes(targetType) ||
+          typeof targetId !== "string" || !mongoose.isValidObjectId(targetId)) {
         res.status(400).json({
           success: false,
           error: "targetType and targetId are required",
@@ -188,6 +204,15 @@ chatbotRouter.post(
         return;
       }
 
+      const user = req.user!;
+      const canSync = user.role === UserRole.SUPERADMIN || (targetType === "HOSPITAL"
+        ? user.role === UserRole.HOSPITAL_ADMIN && String(user.organizationId) === targetId
+        : String(user.doctorProfileId) === targetId || (user.role === UserRole.HOSPITAL_ADMIN &&
+          !!user.organizationId && !!await Doctor.exists({ _id: targetId, organizationId: user.organizationId })));
+      if (!canSync) {
+        res.status(403).json({ success: false, code: "FORBIDDEN", error: "Access denied for this practice." });
+        return;
+      }
       let count = 0;
       if (targetType === "ONLY_DOCTOR" || targetType === "HOSPITAL_DOCTOR") {
         count = await ragKnowledgeService.syncOnlyDoctorKnowledge(targetId);
@@ -217,6 +242,7 @@ async function canUserAccessConversation(
   user: any,
   conv: any
 ): Promise<boolean> {
+  if (conv.conversationType === "ADMIN") return !!conv.userId && String(conv.userId) === String(user.userId);
   if (user.role === UserRole.SUPERADMIN) return true;
 
   if (user.role === UserRole.ONLY_DOCTOR) {
@@ -245,7 +271,7 @@ async function canUserAccessConversation(
 
     if (conv.organizationId) {
       const convOrgIdStr = conv.organizationId._id ? conv.organizationId._id.toString() : conv.organizationId.toString();
-      if (convOrgIdStr === orgIdStr) return true;
+      return convOrgIdStr === orgIdStr;
     }
 
     if (conv.doctorId) {
@@ -271,10 +297,11 @@ chatbotRouter.get(
       const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
       const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string, 10) || 20));
       const skip = (page - 1) * limit;
-      const conversationType = (req.query.conversationType as string) || "PUBLIC";
+      const conversationType = req.query.conversationType === "ADMIN" ? "ADMIN" : "PUBLIC";
       const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
 
-      let baseFilter: any = { conversationType };
+      const baseFilter: any = { conversationType };
+      if (conversationType === "ADMIN") baseFilter.userId = req.user!.userId;
 
       if (user.role === UserRole.SUPERADMIN) {
         const hasDoctorId =
@@ -305,7 +332,7 @@ chatbotRouter.get(
           const docIds = hospitalDocs.map((d) => d._id);
           baseFilter.$or = [
             { organizationId: orgId },
-            { doctorId: { $in: docIds } },
+            { organizationId: null, doctorId: { $in: docIds } },
           ];
         }
       } else if (user.role === UserRole.ONLY_DOCTOR) {
@@ -364,10 +391,11 @@ chatbotRouter.get(
             return;
           }
           baseFilter.doctorId = targetDocId;
+          baseFilter.organizationId = { $in: [orgId, null] };
         } else {
           baseFilter.$or = [
             { organizationId: orgId },
-            { doctorId: { $in: docIds } },
+            { organizationId: null, doctorId: { $in: docIds } },
           ];
         }
       }

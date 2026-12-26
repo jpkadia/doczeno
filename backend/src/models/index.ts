@@ -7,7 +7,7 @@ export * from "./Media";
 export * from "./Service";
 export * from "./Department";
 export * from "./Appointment";
-export * from "./AppointmentCounter";
+export * from "./AppointmentAccessAttempt";
 export * from "./SlotCounter";
 export * from "./Review";
 export * from "./AIContent";

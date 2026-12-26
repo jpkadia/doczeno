@@ -15,7 +15,7 @@ export interface TenantRetrievalScope {
 }
 
 export function formatConsultationHours(raw: string | undefined): string {
-  if (!raw) return "Monday - Saturday: 09:00 AM - 05:00 PM";
+  if (!raw) return "Not listed";
   try {
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
@@ -43,12 +43,10 @@ export class RAGKnowledgeService {
     const { websiteType, organizationId, doctorId } = scope;
 
     if (websiteType === "ONLY_DOCTOR") {
-      if (!doctorId) {
-        // Safe empty condition if doctorId missing
-        return { doctorId: new mongoose.Types.ObjectId(), isActive: true, visibility: "PUBLIC" };
-      }
+      if (!doctorId) return { _id: { $exists: false } };
       return {
         doctorId: new mongoose.Types.ObjectId(String(doctorId)),
+        organizationId: null,
         isActive: true,
         visibility: "PUBLIC",
       };
@@ -56,7 +54,7 @@ export class RAGKnowledgeService {
 
     if (websiteType === "HOSPITAL" || websiteType === "HOSPITAL_CLINIC") {
       if (!organizationId) {
-        return { organizationId: new mongoose.Types.ObjectId(), isActive: true, visibility: "PUBLIC" };
+        return { _id: { $exists: false } };
       }
       return {
         organizationId: new mongoose.Types.ObjectId(String(organizationId)),
@@ -66,27 +64,13 @@ export class RAGKnowledgeService {
     }
 
     if (websiteType === "HOSPITAL_DOCTOR") {
-      const orClauses: Array<FilterQuery<IChatbotKnowledge>> = [];
-
-      if (doctorId) {
-        orClauses.push({
-          doctorId: new mongoose.Types.ObjectId(String(doctorId)),
-        });
-      }
-
-      if (organizationId) {
-        // Parent hospital knowledge chunks
-        orClauses.push({
-          organizationId: new mongoose.Types.ObjectId(String(organizationId)),
-        });
-      }
-
-      if (orClauses.length === 0) {
-        return { _id: new mongoose.Types.ObjectId() };
-      }
-
+      if (!doctorId || !organizationId) return { _id: { $exists: false } };
       return {
-        $or: orClauses,
+        organizationId: new mongoose.Types.ObjectId(String(organizationId)),
+        $or: [
+          { doctorId: new mongoose.Types.ObjectId(String(doctorId)) },
+          { doctorId: null, category: { $ne: "Doctors" } },
+        ],
         isActive: true,
         visibility: "PUBLIC",
       };
@@ -104,12 +88,18 @@ export class RAGKnowledgeService {
     queryText: string,
     limit = 6
   ): Promise<IChatbotKnowledge[]> {
-    const preFilter = this.getTenantFilter(scope);
+    // Directories, provider facts and services are read live. Old indexed
+    // profiles can outlive an affiliation, approval or fee change.
+    const preFilter: FilterQuery<IChatbotKnowledge> = {
+      $and: [this.getTenantFilter(scope)],
+      sourceType: { $in: ["FAQ", "CUSTOM"] },
+      ...(scope.websiteType === "HOSPITAL_DOCTOR" ? {} : { doctorId: scope.websiteType === "ONLY_DOCTOR" ? scope.doctorId : null }),
+    };
 
     // If query has specific words, extract tokens for relevance scoring
     const tokens = queryText
       .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, " ")
+      .replace(/[^\p{L}\p{M}\d\s]/gu, " ")
       .split(/\s+/)
       .filter((w) => w.length > 2);
 
@@ -117,7 +107,7 @@ export class RAGKnowledgeService {
 
     if (tokens.length > 0) {
       // Regex pattern matching any of the significant keywords
-      const regexPatterns = tokens.map((t) => new RegExp(t, "i"));
+      const regexPatterns = [...new Set(tokens)].slice(0, 16).map((t) => new RegExp(t, "i"));
       const searchFilter: FilterQuery<IChatbotKnowledge> = {
         $and: [
           preFilter,
@@ -133,16 +123,6 @@ export class RAGKnowledgeService {
 
       const query = ChatbotKnowledge.find(searchFilter);
       chunks = typeof (query as any)?.limit === "function" ? await (query as any).limit(limit) : await query;
-    }
-
-    // If no direct keyword hits or general greeting, retrieve top primary chunks
-    if (chunks.length === 0) {
-      const query = ChatbotKnowledge.find(preFilter);
-      if (typeof (query as any)?.sort === "function") {
-        chunks = await (query as any).sort({ updatedAt: -1 }).limit(limit);
-      } else {
-        chunks = await query;
-      }
     }
 
     return chunks;
@@ -166,7 +146,9 @@ export class RAGKnowledgeService {
       : null;
 
     // Remove existing chunks for this doctor
-    await ChatbotKnowledge.deleteMany({ doctorId: docObjectId });
+    await ChatbotKnowledge.deleteMany({
+      doctorId: docObjectId, visibility: "PUBLIC", sourceType: { $in: ["DOCTOR_PROFILE", "PAGE_CONTENT", "SERVICE"] },
+    });
 
     const chunksToInsert: Array<Partial<IChatbotKnowledge>> = [];
 
@@ -204,7 +186,7 @@ export class RAGKnowledgeService {
         chunkText: [
           `Clinic Name: ${doctor.clinicName || "Doctor Clinic"}`,
           doctor.address?.street ? `Street: ${doctor.address.street}` : "",
-          `City: ${doctor.address?.city || "Local City"}`,
+          `City: ${doctor.address?.city || "Not listed"}`,
           `State: ${doctor.address?.state || ""}`,
           `Pincode: ${doctor.address?.pincode || ""}`,
           `Email: ${doctor.email}`,
@@ -228,7 +210,7 @@ export class RAGKnowledgeService {
       category: "Appointments",
       chunkText: [
         `Consultation Hours: ${formattedHours}`,
-        `Weekly Off Days: ${doctor.weeklyOff || "Sunday"}`,
+        `Weekly Off Days: ${doctor.weeklyOff || "Not listed"}`,
         `Appointment Required: ${doctor.appointmentRequired ? "Yes, prior appointment is required before visiting." : "Walk-ins accepted, appointment recommended."}`,
       ].join("\n"),
       version: 1,
@@ -236,7 +218,6 @@ export class RAGKnowledgeService {
     });
 
     // 4. Clinical Scope & Specialization Guidance
-    const isCardio = doctor.specialization?.toLowerCase().includes("cardio");
     chunksToInsert.push({
       doctorId: docObjectId,
       websiteId: webObjectId,
@@ -246,12 +227,6 @@ export class RAGKnowledgeService {
       category: "Services",
       chunkText: [
         `Medical Specialization: ${doctor.specialization}`,
-        isCardio
-          ? `Services Offered: Cardiology consultation, heart health assessment, ECG interpretation, hypertension (blood pressure) management, chest pain & discomfort evaluation, cardiovascular disease prevention and management.`
-          : `Services Offered: Clinical consultations and healthcare treatments for ${doctor.specialization}.`,
-        isCardio
-          ? `Scope of Practice: Dr. ${doctor.doctorName} is a Cardiologist (Heart specialist / Hriday Rog). He treats heart conditions, chest discomfort, palpitations, and high BP. He does NOT treat unrelated general ailments like seasonal fever (bukhar), viral flu, cough/cold, stomach infections, dermatology, or dental issues. Patients with general fever or unrelated symptoms should consult a General Physician (MD Medicine).`
-          : `Scope of Practice: Dr. ${doctor.doctorName} specializes specifically in ${doctor.specialization}. For other medical conditions, patients should consult the respective specialists.`,
       ].join("\n"),
       version: 1,
       isActive: true,
@@ -276,7 +251,7 @@ export class RAGKnowledgeService {
     }
 
     if (chunksToInsert.length > 0) {
-      await ChatbotKnowledge.insertMany(chunksToInsert);
+      await ChatbotKnowledge.insertMany(chunksToInsert.map(chunk => ({ ...chunk, organizationId: doctor.organizationId || null })));
     }
 
     return chunksToInsert.length;
@@ -298,7 +273,9 @@ export class RAGKnowledgeService {
       : null;
 
     // Remove existing chunks for this organization
-    await ChatbotKnowledge.deleteMany({ organizationId: orgObjectId });
+    await ChatbotKnowledge.deleteMany({
+      organizationId: orgObjectId, visibility: "PUBLIC", sourceType: { $in: ["HOSPITAL_PROFILE", "PAGE_CONTENT", "DOCTOR_PROFILE"] },
+    });
 
     const chunksToInsert: Array<Partial<IChatbotKnowledge>> = [];
 
@@ -315,9 +292,9 @@ export class RAGKnowledgeService {
         `Hospital Name: ${org.name}`,
         `Institution Type: ${org.type}`,
         org.about ? `About: ${org.about}` : "",
-        `Working Hours: ${org.workingHours || "24/7 Emergency & Inpatient Services"}`,
-        `Weekly Off: ${org.weeklyOff || "Open all days"}`,
-        `Appointment Required: ${org.appointmentRequired ? "Yes for OPD consultations" : "Walk-in OPD and 24/7 Emergency"}`,
+        `Working Hours: ${org.workingHours || "Not listed"}`,
+        `Weekly Off: ${org.weeklyOff || "Not listed"}`,
+        `Appointment Required: ${org.appointmentRequired ? "Yes for OPD consultations" : "No"}`,
       ]
         .filter(Boolean)
         .join("\n"),
@@ -350,6 +327,7 @@ export class RAGKnowledgeService {
     const activeDoctors = await Doctor.find({
       organizationId: orgObjectId,
       status: "ACTIVE",
+      approvalStatus: "APPROVED",
     }).lean();
 
     if (activeDoctors.length > 0) {

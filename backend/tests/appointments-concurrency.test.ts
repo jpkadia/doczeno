@@ -17,13 +17,14 @@ describe("Appointments Concurrency & Privacy Status Tracking", () => {
     await clearTestDatabase();
   });
 
-  it("generates unique, sequential Appointment IDs under concurrent same-millisecond requests", async () => {
-    const { doctor } = await createOnlyDoctorFixture();
+  it("generates unique, unguessable Appointment IDs under concurrent same-millisecond requests", async () => {
+    const { doctor, token } = await createOnlyDoctorFixture();
     const todayStr = getTodayIstDateStr();
 
     const requests = Array.from({ length: 10 }, (_, idx) =>
       request(app)
         .post("/api/v1/appointments")
+        .set("Authorization", `Bearer ${token}`)
         .send({
           doctorId: doctor._id.toString(),
           patientName: `Patient Concurrency ${idx + 1}`,
@@ -51,14 +52,10 @@ describe("Appointments Concurrency & Privacy Status Tracking", () => {
     const dbCount = await Appointment.countDocuments({ doctorId: doctor._id });
     expect(dbCount).toBe(10);
 
-    // Confirm sequential counter values 1..10 exist cleanly
-    const seqNumbers = ids
-      .map((id) => parseInt(id.slice(8), 10))
-      .sort((a, b) => a - b);
-    expect(seqNumbers).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    for (const id of ids) expect(id).toMatch(/^DZ-[2-9A-HJKMNP-TV-Z]{4}-[2-9A-HJKMNP-TV-Z]{4}$/);
   });
 
-  it("scopes hospital sequential Appointment IDs cleanly across doctors under one hospital", async () => {
+  it("keeps Appointment IDs distinct across doctors under one hospital", async () => {
     const { org } = await createHospitalFixture({ slug: "metro-hospital" });
     const { doctor: doc1 } = await createHospitalDoctorFixture(org._id, org.slug, {
       slug: "doc-one",
@@ -135,18 +132,20 @@ describe("Appointments Concurrency & Privacy Status Tracking", () => {
     // Valid tenant check-status succeeds without exposing phone/email
     const okRes = await request(app)
       .post("/api/v1/appointments/check-status")
-      .send({ appointmentId: apptId, slug: siteA.slug });
+      .send({ appointmentId: apptId, slug: siteA.slug, phone: "6655" });
 
     expect(okRes.status).toBe(200);
     expect(okRes.body.data.appointmentId).toBe(apptId);
-    expect(okRes.body.data.patientName).toBe("Private Patient");
+    expect(okRes.body.data.patientName).toBe("P••• P•••");
+    expect(okRes.body.data.notes).toBeUndefined();
+    expect(okRes.body.data.patientAge).toBeUndefined();
     expect(okRes.body.data.patientPhone).toBeUndefined();
     expect(okRes.body.data.patientEmail).toBeUndefined();
 
     // Cross-tenant lookup from siteB must NOT leak siteA's appointment
     const crossRes = await request(app)
       .post("/api/v1/appointments/check-status")
-      .send({ appointmentId: apptId, slug: siteB.slug });
+      .send({ appointmentId: apptId, slug: siteB.slug, phone: "6655" });
 
     expect(crossRes.status).toBe(404);
   });

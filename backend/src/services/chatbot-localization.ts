@@ -89,6 +89,11 @@ function formatFieldLabel(key: BookingFieldKey, lang: ChatbotLanguage): string {
   }
 }
 
+function formatAge(years: number | undefined, exact: string | undefined, lang: ChatbotLanguage) {
+  if (exact) return exact;
+  return (years ?? "") + (lang === "HINDI_SCRIPT" ? " वर्ष" : lang === "GUJARATI_SCRIPT" ? " વર્ષ" : " years");
+}
+
 export function formatBookingSummaryReply(params: {
   lang: ChatbotLanguage;
   hospitalName?: string;
@@ -98,8 +103,8 @@ export function formatBookingSummaryReply(params: {
   isUpdated?: boolean;
 }): string {
   const { lang, hospitalName, doctorLabel, draft, displayDate, isUpdated } = params;
-  const ageVal = draft.patientAge || 30;
-  const notesVal = draft.notes || "General Consultation";
+  const ageVal = formatAge(draft.patientAge, draft.patientAgeText, lang);
+  const notesVal = draft.notes || "";
 
   if (lang === "ENGLISH") {
     const header = isUpdated
@@ -110,7 +115,7 @@ export function formatBookingSummaryReply(params: {
       ...(hospitalName ? [`Hospital: ${hospitalName}`] : []),
       `Doctor: ${doctorLabel}`,
       `Patient: ${draft.patientName}`,
-      `Age: ${ageVal} years`,
+      `Age: ${ageVal}`,
       `Phone: ${draft.patientPhone}`,
       `Reason / Symptoms: ${notesVal}`,
       `Date: ${displayDate}`,
@@ -130,7 +135,7 @@ export function formatBookingSummaryReply(params: {
       ...(hospitalName ? [`अस्पताल: ${hospitalName}`] : []),
       `डॉक्टर: ${doctorLabel}`,
       `मरीज: ${draft.patientName}`,
-      `उम्र: ${ageVal} वर्ष`,
+      `उम्र: ${ageVal}`,
       `फोन: ${draft.patientPhone}`,
       `तकलीफ / कारण: ${notesVal}`,
       `तारीख: ${displayDate}`,
@@ -150,7 +155,7 @@ export function formatBookingSummaryReply(params: {
       ...(hospitalName ? [`હોસ્પિટલ: ${hospitalName}`] : []),
       `ડોક્ટર: ${doctorLabel}`,
       `દર્દી: ${draft.patientName}`,
-      `ઉંમર: ${ageVal} વર્ષ`,
+      `ઉંમર: ${ageVal}`,
       `ફોન: ${draft.patientPhone}`,
       `તકલીફ / કારણ: ${notesVal}`,
       `તારીખ: ${displayDate}`,
@@ -170,7 +175,7 @@ export function formatBookingSummaryReply(params: {
       ...(hospitalName ? [`Hospital: ${hospitalName}`] : []),
       `Doctor: ${doctorLabel}`,
       `Patient: ${draft.patientName}`,
-      `Age: ${ageVal} years`,
+      `Age: ${ageVal}`,
       `Phone: ${draft.patientPhone}`,
       `Takleef / Problem: ${notesVal}`,
       `Date: ${displayDate}`,
@@ -189,7 +194,7 @@ export function formatBookingSummaryReply(params: {
     ...(hospitalName ? [`Hospital: ${hospitalName}`] : []),
     `Doctor: ${doctorLabel}`,
     `Patient: ${draft.patientName}`,
-    `Age: ${ageVal} years`,
+    `Age: ${ageVal}`,
     `Phone: ${draft.patientPhone}`,
     `Takleef / Problem: ${notesVal}`,
     `Date: ${displayDate}`,
@@ -299,6 +304,7 @@ export function formatBookingSuccessReply(params: {
   doctorName: string;
   patientName: string;
   patientAge: number;
+  patientAgeText?: string;
   patientPhone: string;
   displayDate: string;
   timeSlot: string;
@@ -309,29 +315,29 @@ export function formatBookingSuccessReply(params: {
     tokenNumber,
     doctorName,
     patientName,
-    patientAge,
     patientPhone,
     displayDate,
     timeSlot,
   } = params;
+  const age = formatAge(params.patientAge, params.patientAgeText, lang);
 
   if (lang === "ENGLISH") {
-    return `Your appointment has been booked successfully!\n\nAppointment ID: ${appointmentId}\nToken Number: #${tokenNumber}\nDoctor: Dr. ${doctorName}\nPatient: ${patientName}\nAge: ${patientAge} years\nPhone: ${patientPhone}\nDate: ${displayDate}\nTime Slot: ${timeSlot}\n\nPlease arrive at the clinic/hospital on time. You can check your Token # and live OPD queue position anytime in the 'Appointment Status' section or right here using Appointment ID (${appointmentId}).`;
+    return `Your appointment has been booked successfully!\n\nAppointment ID: ${appointmentId}\nToken Number: #${tokenNumber}\nDoctor: Dr. ${doctorName}\nPatient: ${patientName}\nAge: ${age}\nPhone: ${patientPhone}\nDate: ${displayDate}\nTime Slot: ${timeSlot}\n\nStatus: Pending clinic confirmation.`;
   }
 
   if (lang === "HINDI_SCRIPT") {
-    return `आपकी अपॉइंटमेंट सफलतापूर्वक बुक हो गई है!\n\nAppointment ID: ${appointmentId}\nToken Number: #${tokenNumber}\nडॉक्टर: Dr. ${doctorName}\nमरीज: ${patientName}\nउम्र: ${patientAge} वर्ष\nफोन: ${patientPhone}\nतारीख: ${displayDate}\nसमय स्लॉट: ${timeSlot}\n\nकृपया निर्धारित समय पर क्लिनिक/अस्पताल पहुंचें। आप Appointment ID (${appointmentId}) से वेबसाइट के 'Appointment Status' सेक्शन या चैट में अपना टोकन नंबर और लाइव OPD कतार स्थिति देख सकते हैं।`;
+    return `आपकी अपॉइंटमेंट सफलतापूर्वक बुक हो गई है!\n\nAppointment ID: ${appointmentId}\nToken Number: #${tokenNumber}\nडॉक्टर: Dr. ${doctorName}\nमरीज: ${patientName}\nउम्र: ${age}\nफोन: ${patientPhone}\nतारीख: ${displayDate}\nसमय स्लॉट: ${timeSlot}\n\nस्थिति: क्लिनिक की पुष्टि बाकी है।`;
   }
 
   if (lang === "GUJARATI_SCRIPT") {
-    return `તમારી એપોઇન્ટમેન્ટ સફળતાપૂર્વક બુક થઈ ગઈ છે!\n\nAppointment ID: ${appointmentId}\nToken Number: #${tokenNumber}\nડોક્ટર: Dr. ${doctorName}\nદર્દી: ${patientName}\nઉંમર: ${patientAge} વર્ષ\nફોન: ${patientPhone}\nતારીખ: ${displayDate}\nસમય સ્લોટ: ${timeSlot}\n\nકૃપા કરીને નિર્ધારિત સમયે ક્લિનિક/હોસ્પિટલ પર પહોંચો. તમે Appointment ID (${appointmentId}) દ્વારા વેબસાઇટના 'Appointment Status' વિભાગ અથવા ચેટમાં તમારો ટોકન નંબર અને લાઇવ OPD સ્થિતિ જોઈ શકો છો.`;
+    return `તમારી એપોઇન્ટમેન્ટ સફળતાપૂર્વક બુક થઈ ગઈ છે!\n\nAppointment ID: ${appointmentId}\nToken Number: #${tokenNumber}\nડોક્ટર: Dr. ${doctorName}\nદર્દી: ${patientName}\nઉંમર: ${age}\nફોન: ${patientPhone}\nતારીખ: ${displayDate}\nસમય સ્લોટ: ${timeSlot}\n\nસ્થિતિ: ક્લિનિકની પુષ્ટિ બાકી છે.`;
   }
 
   if (lang === "GUJLISH") {
-    return `Tamari appointment safaltapurvak book thai gai chhe!\n\nAppointment ID: ${appointmentId}\nToken Number: #${tokenNumber}\nDoctor: Dr. ${doctorName}\nPatient: ${patientName}\nAge: ${patientAge} years\nPhone: ${patientPhone}\nDate: ${displayDate}\nTime Slot: ${timeSlot}\n\nKripa karine samaysar clinic/hospital pahoncho. Tame Appointment ID (${appointmentId}) thi website na 'Appointment Status' section ke chat ma tamaro Token # ane live OPD queue status joi shako chho.`;
+    return `Tamari appointment safaltapurvak book thai gai chhe!\n\nAppointment ID: ${appointmentId}\nToken Number: #${tokenNumber}\nDoctor: Dr. ${doctorName}\nPatient: ${patientName}\nAge: ${age}\nPhone: ${patientPhone}\nDate: ${displayDate}\nTime Slot: ${timeSlot}\n\nClinic ni pushti baki chhe.`;
   }
 
-  return `Aapki appointment safaltapoorvak book ho gayi hai!\n\nAppointment ID: ${appointmentId}\nToken Number: #${tokenNumber}\nDoctor: Dr. ${doctorName}\nPatient: ${patientName}\nAge: ${patientAge} years\nPhone: ${patientPhone}\nDate: ${displayDate}\nTime Slot: ${timeSlot}\n\nKripya nirdharit samay par clinic/hospital pahunchein. Aap Appointment ID (${appointmentId}) se website ke 'Appointment Status' section ya chat me apna Token # aur live OPD queue position dekh sakte hain.`;
+  return `Aapki appointment safaltapoorvak book ho gayi hai!\n\nAppointment ID: ${appointmentId}\nToken Number: #${tokenNumber}\nDoctor: Dr. ${doctorName}\nPatient: ${patientName}\nAge: ${age}\nPhone: ${patientPhone}\nDate: ${displayDate}\nTime Slot: ${timeSlot}\n\nClinic se confirmation abhi baaki hai.`;
 }
 
 export function formatBookingCancelReply(lang: ChatbotLanguage, duringConfirmation: boolean): string {

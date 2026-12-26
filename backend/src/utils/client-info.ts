@@ -1,4 +1,17 @@
+import { isIP } from "node:net";
 import { Request } from "express";
+
+/**
+ * Address used for rate limits and lockouts, so it must not be forgeable.
+ * On Render every request passes through Cloudflare, which rejects a CF-Connecting-IP sent by
+ * the visitor and sets its own. There the last forwarded address may be a shared proxy.
+ * Anywhere else that header can be forged, so only Express's trusted-proxy address is used.
+ */
+export function getRateLimitIp(req: Request): string {
+  const edgeIp = process.env.RENDER === "true" ? req.headers["cf-connecting-ip"] : undefined;
+  if (typeof edgeIp === "string" && isIP(edgeIp.trim())) return edgeIp.trim();
+  return req.ip || req.socket?.remoteAddress || "";
+}
 
 export interface ParsedUserAgent {
   browser: string;

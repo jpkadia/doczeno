@@ -17,7 +17,7 @@ jobs:
   backend-checks:
     name: Backend Typecheck & Integration Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: backend
@@ -33,13 +33,29 @@ jobs:
           cache-dependency-path: backend/package-lock.json
 
       - name: Install backend dependencies
+        id: install
         run: npm ci
 
+      # Every step below runs even if an earlier one failed, so one push shows all problems.
+      # The tests use a temporary database and no keys. Do not add secrets to this job.
       - name: TypeScript typecheck
         run: npm run typecheck
 
-      - name: Run integration test suite
-        run: npm test
+      - name: TypeScript typecheck of the tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run typecheck:tests
+
+      - name: Unit tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run test:unit
+
+      - name: Integration tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run test:integration
+
+      - name: Patient conversations (75 chats, 442 messages)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run test:conversations
 
   frontend-checks:
     name: Frontend Typecheck

@@ -14,6 +14,8 @@ interface ChatMessage {
   content: string;
   timestamp: string;
   appointmentId?: string;
+  confirmationId?: string;
+  tokenNumber?: number;
   isAppointmentBooked?: boolean;
 }
 
@@ -28,7 +30,7 @@ interface PublicChatbotWidgetProps {
 
 function extractTrackingId(text: string): string | null {
   if (!text) return null;
-  const match = text.match(/Appointment ID:\s*([A-Za-z0-9_-]+)/i);
+  const match = text.match(/Appointment ID:\s*(DZ-[2-9A-Z]{4}-[2-9A-Z]{4}|\d{9,14})/i);
   return match && match[1] ? match[1] : null;
 }
 
@@ -89,7 +91,17 @@ function renderMessageWithLinks(text: string, isUser: boolean, linkColor?: strin
   });
 }
 
-export function PublicChatbotWidget({
+function newPublicSession() {
+  const bytes = crypto.getRandomValues(new Uint8Array(20));
+  return "pub_" + Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function PublicChatbotWidget(props: PublicChatbotWidgetProps) {
+  const key = JSON.stringify([props.parentHospitalSlug, props.slug, props.doctorSlug]);
+  return <ChatSession key={key} {...props} />;
+}
+
+function ChatSession({
   slug,
   doctorSlug,
   parentHospitalSlug,
@@ -144,17 +156,24 @@ export function PublicChatbotWidget({
     }
   };
 
-  // Generate or retrieve persistent sessionId for this visitor session across tabs via localStorage
-  const [sessionId, setSessionId] = React.useState<string>(() => {
-    if (typeof window !== "undefined") {
-      const stored = window.localStorage.getItem(`dz_chat_${slug}_${doctorSlug || ""}`);
-      if (stored) return stored;
-      const created = `pub_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-      window.localStorage.setItem(`dz_chat_${slug}_${doctorSlug || ""}`, created);
-      return created;
+  const primarySlug = parentHospitalSlug || slug;
+  const childDocSlug = doctorSlug || undefined;
+  const storageKey = `dz_chat_${slug}_${doctorSlug || ""}`;
+  const [sessionId, setSessionId] = React.useState("");
+  const revision = React.useRef(0);
+  const sending = React.useRef(false);
+  React.useEffect(() => {
+    const created = newPublicSession();
+    try {
+      const id = window.localStorage.getItem(storageKey) || created;
+      window.localStorage.setItem(storageKey, id);
+      // Restore from tenant-scoped history instead of persisting patient messages locally.
+      window.localStorage.removeItem(`dz_chat_messages_${id}`);
+      setSessionId(id);
+    } catch {
+      setSessionId(created);
     }
-    return `pub_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-  });
+  }, [storageKey]);
 
   const defaultGreeting: ChatMessage = {
     id: "initial-greeting",
@@ -163,91 +182,40 @@ export function PublicChatbotWidget({
     timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
   };
 
-  const [messages, setMessages] = React.useState<ChatMessage[]>(() => {
-    if (typeof window !== "undefined") {
-      const storedSession = window.localStorage.getItem(`dz_chat_${slug}_${doctorSlug || ""}`);
-      if (storedSession) {
-        const cached = window.localStorage.getItem(`dz_chat_messages_${storedSession}`);
-        if (cached) {
-          try {
-            const parsed = JSON.parse(cached);
-            if (Array.isArray(parsed) && parsed.length > 0) {
-              return parsed;
-            }
-          } catch {
-            // ignore cache parse failure
-          }
-        }
-      }
-    }
-    return [defaultGreeting];
-  });
+  const [messages, setMessages] = React.useState<ChatMessage[]>([defaultGreeting]);
 
-  // Synchronize messages with localStorage whenever they change
+  const fetchHistory = React.useCallback(async () => {
+    const query = new URLSearchParams({ slug: primarySlug });
+    if (childDocSlug) query.set("doctorSlug", childDocSlug);
+    const res = await apiClient.get<{ data: { messages: ChatMessage[] } }>(
+      `/chatbot/public/history/${encodeURIComponent(sessionId)}?${query}`
+    );
+    return res.data.messages.map((m, idx): ChatMessage => ({
+      ...m,
+      id: `hist-${idx}`,
+      timestamp: new Date(m.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      appointmentId: m.role === "assistant" ? m.appointmentId || extractTrackingId(m.content) || undefined : undefined,
+    }));
+  }, [sessionId, primarySlug, childDocSlug]);
+
   React.useEffect(() => {
-    if (typeof window !== "undefined" && sessionId) {
-      window.localStorage.setItem(`dz_chat_messages_${sessionId}`, JSON.stringify(messages));
-    }
-  }, [messages, sessionId]);
-
-  // Rehydrate past conversation turns from backend on mount if page was refreshed or opened in new tab
-  React.useEffect(() => {
-    let isMounted = true;
-    async function loadHistory() {
-      if (!sessionId) return;
-      try {
-        const res = await apiClient.get<{
-          success: boolean;
-          data: { messages?: Array<{ role: string; content: string; timestamp?: string }> };
-        }>(`/chatbot/public/history/${sessionId}`);
-
-        if (isMounted && res.data?.messages && res.data.messages.length > 0) {
-          const loaded: ChatMessage[] = res.data.messages.map((m, idx) => {
-            const trackingId = extractTrackingId(m.content) || undefined;
-            return {
-              id: `hist-${idx}-${Date.now()}`,
-              role: m.role === "user" ? "user" : "assistant",
-              content: cleanPlainText(m.content),
-              timestamp: m.timestamp
-                ? new Date(m.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-                : new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-              appointmentId: trackingId,
-              isAppointmentBooked: Boolean(trackingId),
-            };
-          });
-
-          setMessages(loaded);
-          if (typeof window !== "undefined") {
-            window.localStorage.setItem(`dz_chat_messages_${sessionId}`, JSON.stringify(loaded));
-          }
-        }
-      } catch {
-        // Fallback to cached or initial state gracefully
-      }
-    }
-
-    loadHistory();
-    return () => {
-      isMounted = false;
-    };
-  }, [sessionId]);
+    if (!sessionId) return;
+    let mounted = true;
+    const atStart = revision.current;
+    fetchHistory().then(history => {
+      if (mounted && atStart === revision.current && history.length) setMessages(history);
+    }).catch(() => { /* A network error must not block a new chat. */ });
+    return () => { mounted = false; };
+  }, [sessionId, fetchHistory]);
 
   const handleClearChat = () => {
-    if (typeof window !== "undefined" && sessionId) {
-      window.localStorage.removeItem(`dz_chat_messages_${sessionId}`);
-    }
-    const newSessionId = `pub_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-    setSessionId(newSessionId);
-    const newGreeting: ChatMessage = {
-      ...defaultGreeting,
-      id: `initial-greeting-${Date.now()}`,
-      timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-    };
-    if (typeof window !== "undefined") {
-      window.localStorage.setItem(`dz_chat_${slug}_${doctorSlug || ""}`, newSessionId);
-      window.localStorage.setItem(`dz_chat_messages_${newSessionId}`, JSON.stringify([newGreeting]));
-    }
-    setMessages([newGreeting]);
+    if (sending.current) return;
+    revision.current++;
+    const id = newPublicSession();
+    setSessionId(id);
+    try { window.localStorage.setItem(storageKey, id); } catch { /* Storage unavailable. */ }
+    setMessages([defaultGreeting]);
+    setInput("");
     setErrorMessage(null);
   };
 
@@ -272,7 +240,7 @@ export function PublicChatbotWidget({
 
   const handleSendMessage = async (textToSend?: string) => {
     const text = (textToSend || input).trim();
-    if (!text || loading) return;
+    if (!text || loading || !sessionId || sending.current) return;
 
     if (text.length > 500) {
       setErrorMessage("Message is too long. Please keep under 500 characters.");
@@ -282,6 +250,9 @@ export function PublicChatbotWidget({
     setErrorMessage(null);
     setInput("");
 
+    sending.current = true;
+    revision.current++;
+    const confirmationId = messages.at(-1)?.confirmationId ?? null;
     const userMessage: ChatMessage = {
       id: `user-${Date.now()}`,
       role: "user",
@@ -293,21 +264,19 @@ export function PublicChatbotWidget({
     setLoading(true);
 
     try {
-      // Determine correct slug parameters
-      const primarySlug = parentHospitalSlug || slug;
-      const childDocSlug = parentHospitalSlug ? doctorSlug : (websiteType === "HOSPITAL_DOCTOR" ? doctorSlug : undefined);
-
       const response = await apiClient.post<{
         success: boolean;
         response: string;
         sessionId: string;
-        turnCount?: number;
+        confirmationId?: string;
+        tokenNumber?: number;
         appointmentId?: string;
         isAppointmentBooked?: boolean;
       }>("/chatbot/public/message", {
         slug: primarySlug,
         doctorSlug: childDocSlug,
         message: text,
+        confirmationId,
         sessionId,
       });
 
@@ -319,11 +288,20 @@ export function PublicChatbotWidget({
         content: response.response,
         timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
         appointmentId: extractedId,
-        isAppointmentBooked: response.isAppointmentBooked || Boolean(extractedId),
+        confirmationId: response.confirmationId,
+        tokenNumber: response.tokenNumber,
+        isAppointmentBooked: response.isAppointmentBooked,
       };
 
       setMessages((prev) => [...prev, assistantMessage]);
     } catch (err: unknown) {
+      if (confirmationId) {
+        const history = await fetchHistory().catch(() => []);
+        if (history.at(-1)?.appointmentId && history.some(m => m.confirmationId === confirmationId)) {
+          setMessages(history);
+          return;
+        }
+      }
       const msg =
         err instanceof Error
           ? err.message
@@ -331,16 +309,18 @@ export function PublicChatbotWidget({
           ? String((err as { message: unknown }).message)
           : "Failed to deliver message. Please try again shortly.";
       setErrorMessage(msg);
+      setInput(text);
       const failMessage: ChatMessage = {
         id: `error-${Date.now()}`,
         role: "assistant",
-        content: msg.includes("Too many requests")
+        content: confirmationId ? "Booking status is uncertain. Refresh this chat to check your Appointment ID before trying again." : msg.includes("Too many requests")
           ? "You have reached the rate limit. Please wait a moment before sending another message."
           : "I am having trouble connecting to the clinic knowledge service right now. Please call the clinic directly.",
         timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
       };
       setMessages((prev) => [...prev, failMessage]);
     } finally {
+      sending.current = false;
       setLoading(false);
     }
   };
@@ -454,6 +434,7 @@ export function PublicChatbotWidget({
               <button
                 type="button"
                 onClick={handleClearChat}
+                disabled={loading}
                 className="text-slate-400 hover:text-white rounded-lg p-1.5 transition-colors focus:outline-none"
                 title="Clear chat screen (starts fresh chat in browser)"
                 aria-label="Clear chat screen"
@@ -495,7 +476,7 @@ export function PublicChatbotWidget({
             }}
           >
             {messages.map((msg) => {
-              const trackingId = msg.appointmentId || (msg.role === "assistant" ? extractTrackingId(msg.content) : null);
+              const trackingId = msg.role === "assistant" ? msg.appointmentId || extractTrackingId(msg.content) : null;
               const isCopied = trackingId ? copiedId === trackingId : false;
 
               return (
@@ -545,7 +526,7 @@ export function PublicChatbotWidget({
                             <span>Appointment ID</span>
                           </span>
                           <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 font-semibold border border-emerald-300 dark:border-emerald-700">
-                            Confirmed
+                            {msg.tokenNumber ? `Token #${msg.tokenNumber}` : "Tracking ID"}
                           </span>
                         </div>
 

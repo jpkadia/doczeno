@@ -2,10 +2,20 @@ import { Router, Request, Response, NextFunction } from "express";
 import { Appointment, Website, Organization, Doctor, SlotCounter } from "@/models";
 import { appointmentCreateSchema } from "@/validations";
 import { requireAuthenticatedUser } from "@/middleware/auth";
-import { UserRole, WebsiteType } from "@/types";
+import { requireDoctorAccess } from "@/middleware/rbac";
+import { UserRole } from "@/types";
 import { logAuditEvent } from "@/services/audit.service";
 import { getBookingWindowDays } from "@/services/appointment-schedule.service";
 import { normalizeTenantSlugs } from "@/utils/slug";
+import { createRateLimiter } from "@/middleware/rate-limiter";
+import { getRateLimitIp } from "@/utils/client-info";
+import {
+  cancelByPatient,
+  maskName,
+  resolveStatusBoxScope,
+  verifyPatientAccess,
+  type AccessFailure,
+} from "@/services/appointment-access.service";
 import {
   resolveDoctorByIdOrSlug,
   resolveOrganizationByIdOrSlug,
@@ -227,11 +237,29 @@ appointmentRouter.get(
 );
 
 /**
+ * Desk bookings skip the online-booking switch and the "slot has ended" rule, so only a
+ * signed-in admin of that doctor may create them. The public form needs no login.
+ */
+const isDeskBooking = (req: Request) => req.body?.source === "SLUG_ADMIN" || req.body?.source === "WALK_IN";
+
+/**
  * POST /api/v1/appointments
  * Public & Admin: Atomic slot-locked booking endpoint
  */
 appointmentRouter.post(
   "/",
+  (req, res, next) => isDeskBooking(req) ? requireAuthenticatedUser(req, res, next) : next(),
+  async (req, res, next) => {
+    if (!isDeskBooking(req)) return next();
+    try {
+      // The desk may send a slug, while access is checked by ID.
+      const doctor = await resolveDoctorByIdOrSlug(req.body.doctorId, req.body.organizationId || undefined, { lean: true, select: "_id" });
+      if (doctor) req.body.doctorId = String(doctor._id);
+      return await requireDoctorAccess(req, res, next);
+    } catch (error) {
+      return next(error);
+    }
+  },
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const validated = appointmentCreateSchema.parse(req.body);
@@ -318,179 +346,65 @@ appointmentRouter.post(
   }
 );
 
+// Per-address ceiling on top of the per-appointment lock in the access service.
+const statusBoxLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 30,
+  message: "Too many requests. Please wait a minute and try again.",
+});
+
+const accessErrors: Record<AccessFailure, { status: number; error: string }> = {
+  PHONE_REQUIRED: { status: 400, error: "Please enter the mobile number used for this booking." },
+  NOT_MATCHED: { status: 404, error: "The Appointment ID or mobile number does not match. Please check both and try again." },
+  LOCKED: { status: 429, error: "Too many attempts. Please try again after 15 minutes or contact the clinic." },
+};
+
+/** Validates the request, finds the tenant and proves ownership. Sends the error response itself. */
+async function openPatientAppointment(req: Request, res: Response, level: "VIEW" | "CHANGE") {
+  const { appointmentId, slug, doctorSlug, phone } = req.body ?? {};
+  const fail = (status: number, error: string, code: string) => {
+    res.status(status).json({ success: false, error, code });
+    return null;
+  };
+  if (typeof appointmentId !== "string" || !appointmentId.trim()) return fail(400, "Appointment ID is required", "INVALID_APPOINTMENT_ID");
+  if (!slug || typeof slug !== "string") return fail(400, "Website slug is required", "INVALID_SLUG");
+  const tenant = await resolveStatusBoxScope(slug, doctorSlug ? String(doctorSlug) : undefined);
+  if (!("scope" in tenant)) return fail(tenant.status, tenant.error, tenant.code);
+  const access = await verifyPatientAccess({
+    appointmentId, scope: tenant.scope, level, ip: getRateLimitIp(req),
+    phone: typeof phone === "string" || typeof phone === "number" ? String(phone) : null,
+  });
+  if (!access.ok) return fail(accessErrors[access.code].status, accessErrors[access.code].error, access.code);
+  return access.appointment;
+}
+
 /**
  * POST /api/v1/appointments/check-status
- * Public: Check appointment status using Appointment ID within the doctor/hospital website scope
+ * Public: Appointment ID + last 4 digits (or all 10) of the booking mobile number
  */
 appointmentRouter.post(
   "/check-status",
+  statusBoxLimiter,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { appointmentId, slug, doctorSlug } = req.body;
-
-      if (!appointmentId || typeof appointmentId !== "string" || !appointmentId.trim()) {
-        res.status(400).json({
-          success: false,
-          error: "Appointment ID is required",
-          code: "INVALID_APPOINTMENT_ID",
-        });
-        return;
-      }
-
-      if (!slug || typeof slug !== "string") {
-        res.status(400).json({
-          success: false,
-          error: "Website slug is required",
-          code: "INVALID_SLUG",
-        });
-        return;
-      }
-
-      const { slug: cleanSlug, doctorSlug: cleanDocSlug } = normalizeTenantSlugs(
-        slug,
-        doctorSlug ? String(doctorSlug) : undefined
-      );
-
-      const rawApptId = appointmentId.trim();
-      const cleanApptId = rawApptId.toUpperCase();
-      const idVariants: string[] = [rawApptId, cleanApptId];
-      if (cleanApptId.startsWith("APT-")) {
-        idVariants.push(cleanApptId.replace(/^APT-/, ""));
-      } else {
-        idVariants.push(`APT-${cleanApptId}`);
-      }
-      const uniqueVariants = Array.from(new Set(idVariants.filter(Boolean)));
-      const apptIdCondition = uniqueVariants.length === 1 ? uniqueVariants[0] : { $in: uniqueVariants };
-      let appointmentQuery: Record<string, unknown> | null = null;
-
-      // 1. Hospital Doctor route (/:slug/:doctorSlug)
-      if (cleanDocSlug) {
-        const org = await Organization.findOne({ slug: cleanSlug });
-        if (!org) {
-          res.status(404).json({ success: false, error: "Hospital not found", code: "NOT_FOUND" });
-          return;
-        }
-        const doc = await Doctor.findOne({ organizationId: org._id, slug: cleanDocSlug });
-        if (!doc) {
-          res.status(404).json({ success: false, error: "Doctor not found under this hospital", code: "NOT_FOUND" });
-          return;
-        }
-        if (org.isAppointmentTrackingBoxEnabled === false || doc.isAppointmentTrackingBoxEnabled === false) {
-          res.status(403).json({
-            success: false,
-            error: "Appointment status tracking is currently disabled by the administrator.",
-            code: "TRACKING_BOX_DISABLED",
-          });
-          return;
-        }
-
-        appointmentQuery = {
-          appointmentId: apptIdCondition,
-          organizationId: org._id,
-          doctorId: doc._id,
-        };
-      } else {
-        // 2. Single slug: Check Website or Doctor or Organization
-        const website = await Website.findOne({ slug: cleanSlug });
-        if (website) {
-          if (website.websiteType === WebsiteType.ONLY_DOCTOR) {
-            const doc = await Doctor.findById(website.doctorId || website.ownerId);
-            if (!doc) {
-              res.status(404).json({ success: false, error: "Doctor profile not found", code: "NOT_FOUND" });
-              return;
-            }
-            if (doc.isAppointmentTrackingBoxEnabled === false) {
-              res.status(403).json({
-                success: false,
-                error: "Appointment status tracking is currently disabled by the administrator.",
-                code: "TRACKING_BOX_DISABLED",
-              });
-              return;
-            }
-            appointmentQuery = {
-              appointmentId: apptIdCondition,
-              doctorId: doc._id,
-              $or: [{ organizationId: null }, { organizationId: { $exists: false } }],
-            };
-          } else if (website.websiteType === WebsiteType.HOSPITAL_CLINIC) {
-            const org = await Organization.findById(website.organizationId || website.ownerId);
-            if (!org) {
-              res.status(404).json({ success: false, error: "Hospital not found", code: "NOT_FOUND" });
-              return;
-            }
-            if (org.isAppointmentTrackingBoxEnabled === false) {
-              res.status(403).json({
-                success: false,
-                error: "Appointment status tracking is currently disabled by the administrator.",
-                code: "TRACKING_BOX_DISABLED",
-              });
-              return;
-            }
-            appointmentQuery = {
-              appointmentId: apptIdCondition,
-              organizationId: org._id,
-            };
-          }
-        }
-
-        if (!appointmentQuery) {
-          // Direct doctor slug fallback
-          const directDoc = await Doctor.findOne({ slug: cleanSlug });
-          if (directDoc) {
-            if (directDoc.organizationId) {
-              // Hospital doctor direct slug -> query under that doctor and org
-              appointmentQuery = {
-                appointmentId: apptIdCondition,
-                doctorId: directDoc._id,
-                organizationId: directDoc.organizationId,
-              };
-            } else {
-              // Autonomous doctor
-              appointmentQuery = {
-                appointmentId: apptIdCondition,
-                doctorId: directDoc._id,
-                $or: [{ organizationId: null }, { organizationId: { $exists: false } }],
-              };
-            }
-          } else {
-            // Direct organization slug fallback
-            const directOrg = await Organization.findOne({ slug: cleanSlug });
-            if (directOrg) {
-              appointmentQuery = {
-                appointmentId: apptIdCondition,
-                organizationId: directOrg._id,
-              };
-            }
-          }
-        }
-      }
-
-      if (!appointmentQuery) {
-        res.status(404).json({
-          success: false,
-          error: "Healthcare practice website not found",
-          code: "NOT_FOUND",
-        });
-        return;
-      }
-
-      const appointment = await Appointment.findOne(appointmentQuery)
-        .populate("doctorId", "doctorName specialization")
-        .populate("organizationId", "name");
-
-      if (!appointment) {
-        res.status(404).json({
-          success: false,
-          error: `No appointment found with ID "${rawApptId}" for this doctor/hospital. Please check your Appointment ID.`,
-          code: "APPOINTMENT_NOT_FOUND",
-        });
-        return;
-      }
-
+      const appointment = await openPatientAppointment(req, res, "VIEW");
+      if (!appointment) return;
+      await appointment.populate([
+        { path: "doctorId", select: "doctorName specialization" },
+        { path: "organizationId", select: "name" },
+      ]);
       const docObj = appointment.doctorId as any;
       const orgObj = appointment.organizationId as any;
-      const queueInfo = await AppointmentBookingService.getAppointmentLiveQueueStatus(appointment);
+      const queueInfo = await AppointmentBookingService.getAppointmentLiveQueueStatus({
+        doctorId: docObj?._id ?? appointment.doctorId,
+        appointmentDate: appointment.appointmentDate,
+        timeSlot: appointment.timeSlot,
+        slotKey: appointment.slotKey,
+        tokenNumber: appointment.tokenNumber,
+        status: appointment.status,
+      });
 
+      // Age, reason for visit and the full name stay with the clinic.
       res.status(200).json({
         success: true,
         data: {
@@ -498,14 +412,12 @@ appointmentRouter.post(
           tokenNumber: appointment.tokenNumber ?? null,
           slotKey: appointment.slotKey || queueInfo.slotKey,
           status: appointment.status,
-          patientName: appointment.patientName,
-          patientAge: appointment.patientAge,
+          patientName: maskName(appointment.patientName),
           doctorName: docObj?.doctorName || "Doctor",
           doctorSpecialization: docObj?.specialization || "General Medicine",
           hospitalName: orgObj?.name || undefined,
           appointmentDate: appointment.appointmentDate,
           timeSlot: appointment.timeSlot,
-          notes: appointment.notes,
           createdAt: appointment.createdAt,
           queueInfo,
         },
@@ -518,207 +430,27 @@ appointmentRouter.post(
 
 /**
  * POST /api/v1/appointments/cancel
- * Public: Patient can cancel their own appointment using Appointment ID from the website
+ * Public: Patient cancels their own appointment with the Appointment ID + full mobile number
  */
 appointmentRouter.post(
   "/cancel",
+  statusBoxLimiter,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { appointmentId, slug, doctorSlug, reason } = req.body;
-
-      if (!appointmentId || typeof appointmentId !== "string" || !appointmentId.trim()) {
+      const appointment = await openPatientAppointment(req, res, "CHANGE");
+      if (!appointment) return;
+      const reason = typeof req.body.reason === "string" ? req.body.reason.trim().slice(0, 300) : "";
+      const result = await cancelByPatient(appointment, reason || "Cancelled by patient via website status portal");
+      if (result !== "CANCELLED") {
         res.status(400).json({
           success: false,
-          error: "Appointment ID is required",
-          code: "INVALID_APPOINTMENT_ID",
+          error: result === "ALREADY_COMPLETED"
+            ? "Completed appointments cannot be cancelled."
+            : "This appointment is already cancelled and cannot be modified.",
+          code: result,
         });
         return;
       }
-
-      if (!slug || typeof slug !== "string") {
-        res.status(400).json({
-          success: false,
-          error: "Website slug is required",
-          code: "INVALID_SLUG",
-        });
-        return;
-      }
-
-      const { slug: cleanSlug, doctorSlug: cleanDocSlug } = normalizeTenantSlugs(
-        slug,
-        doctorSlug ? String(doctorSlug) : undefined
-      );
-
-      const rawApptId = appointmentId.trim();
-      const cleanApptId = rawApptId.toUpperCase();
-      const idVariants: string[] = [rawApptId, cleanApptId];
-      if (cleanApptId.startsWith("APT-")) {
-        idVariants.push(cleanApptId.replace(/^APT-/, ""));
-      } else {
-        idVariants.push(`APT-${cleanApptId}`);
-      }
-      const uniqueVariants = Array.from(new Set(idVariants.filter(Boolean)));
-      const apptIdCondition = uniqueVariants.length === 1 ? uniqueVariants[0] : { $in: uniqueVariants };
-      let appointmentQuery: Record<string, unknown> | null = null;
-
-      // 1. Hospital Doctor route (/:slug/:doctorSlug)
-      if (cleanDocSlug) {
-        const org = await Organization.findOne({ slug: cleanSlug });
-        if (!org) {
-          res.status(404).json({ success: false, error: "Hospital not found", code: "NOT_FOUND" });
-          return;
-        }
-        const doc = await Doctor.findOne({ organizationId: org._id, slug: cleanDocSlug });
-        if (!doc) {
-          res.status(404).json({ success: false, error: "Doctor not found under this hospital", code: "NOT_FOUND" });
-          return;
-        }
-        if (org.isAppointmentTrackingBoxEnabled === false || doc.isAppointmentTrackingBoxEnabled === false) {
-          res.status(403).json({
-            success: false,
-            error: "Appointment status tracking is currently disabled by the administrator.",
-            code: "TRACKING_BOX_DISABLED",
-          });
-          return;
-        }
-
-        appointmentQuery = {
-          appointmentId: apptIdCondition,
-          organizationId: org._id,
-          doctorId: doc._id,
-        };
-      } else {
-        // 2. Single slug: Check Website or Doctor or Organization
-        const website = await Website.findOne({ slug: cleanSlug });
-        if (website) {
-          if (website.websiteType === WebsiteType.ONLY_DOCTOR) {
-            const doc = await Doctor.findById(website.doctorId || website.ownerId);
-            if (!doc) {
-              res.status(404).json({ success: false, error: "Doctor profile not found", code: "NOT_FOUND" });
-              return;
-            }
-            if (doc.isAppointmentTrackingBoxEnabled === false) {
-              res.status(403).json({
-                success: false,
-                error: "Appointment status tracking is currently disabled by the administrator.",
-                code: "TRACKING_BOX_DISABLED",
-              });
-              return;
-            }
-            appointmentQuery = {
-              appointmentId: apptIdCondition,
-              doctorId: doc._id,
-              $or: [{ organizationId: null }, { organizationId: { $exists: false } }],
-            };
-          } else if (website.websiteType === WebsiteType.HOSPITAL_CLINIC) {
-            const org = await Organization.findById(website.organizationId || website.ownerId);
-            if (!org) {
-              res.status(404).json({ success: false, error: "Hospital not found", code: "NOT_FOUND" });
-              return;
-            }
-            if (org.isAppointmentTrackingBoxEnabled === false) {
-              res.status(403).json({
-                success: false,
-                error: "Appointment status tracking is currently disabled by the administrator.",
-                code: "TRACKING_BOX_DISABLED",
-              });
-              return;
-            }
-            appointmentQuery = {
-              appointmentId: apptIdCondition,
-              organizationId: org._id,
-            };
-          }
-        }
-
-        if (!appointmentQuery) {
-          // Direct doctor slug fallback
-          const directDoc = await Doctor.findOne({ slug: cleanSlug });
-          if (directDoc) {
-            if (directDoc.organizationId) {
-              appointmentQuery = {
-                appointmentId: apptIdCondition,
-                doctorId: directDoc._id,
-                organizationId: directDoc.organizationId,
-              };
-            } else {
-              appointmentQuery = {
-                appointmentId: apptIdCondition,
-                doctorId: directDoc._id,
-                $or: [{ organizationId: null }, { organizationId: { $exists: false } }],
-              };
-            }
-          } else {
-            // Direct organization slug fallback
-            const directOrg = await Organization.findOne({ slug: cleanSlug });
-            if (directOrg) {
-              appointmentQuery = {
-                appointmentId: apptIdCondition,
-                organizationId: directOrg._id,
-              };
-            }
-          }
-        }
-      }
-
-      if (!appointmentQuery) {
-        res.status(404).json({
-          success: false,
-          error: "Healthcare practice website not found",
-          code: "NOT_FOUND",
-        });
-        return;
-      }
-
-      const appointment = await Appointment.findOne(appointmentQuery);
-      if (!appointment) {
-        res.status(404).json({
-          success: false,
-          error: `No appointment found with ID "${rawApptId}" for this doctor/hospital.`,
-          code: "APPOINTMENT_NOT_FOUND",
-        });
-        return;
-      }
-
-      if (appointment.status === "CANCELLED") {
-        res.status(400).json({
-          success: false,
-          error: "This appointment is already cancelled and cannot be modified.",
-          code: "ALREADY_CANCELLED",
-        });
-        return;
-      }
-
-      if (appointment.status === "COMPLETED") {
-        res.status(400).json({
-          success: false,
-          error: "Completed appointments cannot be cancelled.",
-          code: "ALREADY_COMPLETED",
-        });
-        return;
-      }
-
-      const previousStatus = appointment.status;
-      await AppointmentBookingService.releaseSlotOnCancellation(appointment, "PATIENT");
-
-      await logAuditEvent({
-        userId: null,
-        userEmail: appointment.patientEmail || appointment.patientPhone,
-        action: "APPOINTMENT_CANCELLED_BY_PATIENT",
-        entityType: "Appointment",
-        entityId: appointment._id.toString(),
-        organizationId: appointment.organizationId ? appointment.organizationId.toString() : null,
-        doctorId: appointment.doctorId.toString(),
-        details: {
-          previousStatus,
-          newStatus: "CANCELLED",
-          patientName: appointment.patientName,
-          appointmentId: appointment.appointmentId,
-          tokenNumber: appointment.tokenNumber,
-          reason: reason || "Cancelled by patient via website status portal",
-        },
-      });
-
       res.status(200).json({
         success: true,
         message: "Your appointment has been cancelled successfully.",

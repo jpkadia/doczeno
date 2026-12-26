@@ -1,10 +1,13 @@
 import mongoose from "mongoose";
+import { createHash } from "node:crypto";
+import { fitReason } from "./chatbot-directory";
+import { storedReason } from "./chatbot-specialty";
+import { generateAppointmentId } from "@/utils/appointment-id";
 import {
   Appointment,
   IAppointment,
   Doctor,
   SlotCounter,
-  getNextAppointmentId,
 } from "@/models";
 import {
   DAY_NAMES,
@@ -30,11 +33,20 @@ export interface ResolvedSlotOption {
   bookedCount: number;
   remainingSeats: number | null;
   isFull: boolean;
+  /** Today's slot whose end time has passed. */
+  isPast: boolean;
   currentServingToken: number;
   lastTokenNumber: number;
 }
 
 export interface BookAppointmentInput {
+  // Server-assigned once per reviewed chatbot draft. Retries share MongoDB's unique _id.
+  chatbotBookingKey?: string;
+  reviewedDoctor?: { name: string; specialization: string };
+  /** Departments the classifier chose for free text; empty when the clinic must decide. */
+  reasonDepartments?: string[];
+  /** Exact age of a baby, such as "6 months". */
+  patientAgeText?: string;
   doctorId?: string | null;
   organizationId?: string | null;
   patientName: string;
@@ -193,6 +205,19 @@ function createApiError(
   return err;
 }
 
+function istNow() {
+  const minutes = new Date(Date.now() + 330 * 60000);
+  return { dateKey: getISTDateParts().dateStr, minute: minutes.getUTCHours() * 60 + minutes.getUTCMinutes() };
+}
+
+/** True once today's slot is over. Undated and overnight sessions are never treated as over. */
+function hasSlotEnded(dateKey: string, startTime: string | undefined, endTime: string | undefined, now: { dateKey: string; minute: number }) {
+  if (dateKey !== now.dateKey || !startTime || !endTime) return false;
+  const start = parseTimeToMinutes(startTime);
+  const end = parseTimeToMinutes(endTime);
+  return start !== null && end !== null && end > start && now.minute >= end;
+}
+
 let slotCounterIndexPromise: Promise<void> | null = null;
 async function ensureSlotCounterIndex(): Promise<void> {
   if (!slotCounterIndexPromise) {
@@ -271,6 +296,7 @@ export class AppointmentBookingService {
       counterMap.set(c.slotKey, c);
     }
 
+    const nowParts = istNow();
     const slots: ResolvedSlotOption[] = rawSlots.map((sl) => {
       const slotKey = buildSlotKey(sl.startTime, sl.endTime);
       const displayLabel = buildSlotDisplayLabel(sl.startTime, sl.endTime);
@@ -290,6 +316,7 @@ export class AppointmentBookingService {
         bookedCount,
         remainingSeats,
         isFull,
+        isPast: hasSlotEnded(dateKey, sl.startTime, sl.endTime, nowParts),
         currentServingToken: Number(counter?.currentServingToken || 0),
         lastTokenNumber: Number(counter?.lastTokenNumber || 0),
       };
@@ -384,6 +411,11 @@ export class AppointmentBookingService {
   public static async bookAppointment(
     input: BookAppointmentInput
   ): Promise<BookAppointmentResult> {
+    const chatbot = input.source === "AI_CHATBOT";
+    const reviewError = () => createApiError("Please review the doctor and reason for this appointment again.", 409, "CHATBOT_REVIEW_REQUIRED");
+    if (chatbot && (!input.doctorId || !input.reviewedDoctor || !/^[a-f0-9]{24}$/i.test(input.chatbotBookingKey || ""))) {
+      throw reviewError();
+    }
     let targetDoctorId = input.doctorId ? String(input.doctorId).trim() : "";
     let orgDoc: any = null;
 
@@ -420,6 +452,19 @@ export class AppointmentBookingService {
         403,
         "DOCTOR_INACTIVE"
       );
+    }
+
+    if (chatbot) {
+      const reason = storedReason(input.notes, input.reasonDepartments);
+      const orgId = String(orgDoc?._id || "");
+      if (!reason || !targetDoctorId || String(doctor._id) !== targetDoctorId ||
+          String(input.organizationId || "") !== orgId || String(doctor.organizationId || "") !== orgId ||
+          doctor.approvalStatus !== "APPROVED" || doctor.doctorName !== input.reviewedDoctor?.name ||
+          doctor.specialization !== input.reviewedDoctor?.specialization ||
+          [doctor, orgDoc].some(entity => entity?.isWebsiteChatbotEnabled === false || entity?.isChatbotBookingEnabled === false) ||
+          (await fitReason(reason, doctor, orgId || undefined)).rest.length) {
+        throw reviewError();
+      }
     }
 
     if (doctor.organizationId && !orgDoc) {
@@ -467,10 +512,24 @@ export class AppointmentBookingService {
       );
     }
 
-    const matchedSlot = this.matchRequestedSlot(daySlotsResult.slots, input.timeSlot);
-    if (!matchedSlot) {
+    // Reception may still register a walk-in for a session that just ended; online booking may not.
+    const online = !input.source || input.source === "WEBSITE_FORM" || chatbot;
+    const matchedSlot = this.matchRequestedSlot(online ? daySlotsResult.slots.filter((s) => !s.isPast) : daySlotsResult.slots, input.timeSlot);
+    const endedSlot = matchedSlot ? null : this.matchRequestedSlot(daySlotsResult.slots, input.timeSlot);
+    if (online && endedSlot?.isPast) {
+      const later = daySlotsResult.slots.filter((s) => !s.isFull && !s.isPast);
+      throw createApiError(
+        `The ${endedSlot.displayLabel} slot has already ended today. ` + (later.length
+          ? `Available slots: ${later.map((s) => s.displayLabel).join(", ")}.`
+          : "Please choose another date."),
+        400,
+        "SLOT_ENDED",
+        { availableSlots: later }
+      );
+    }
+    if (!matchedSlot || (input.source === "AI_CHATBOT" && input.chatbotBookingKey && matchedSlot.displayLabel !== input.timeSlot)) {
       const openOptionsText = daySlotsResult.slots
-        .filter((s) => !s.isFull)
+        .filter((s) => !s.isFull && !(online && s.isPast))
         .map((s) =>
           s.maxPatients !== null
             ? `${s.displayLabel} (${s.remainingSeats} left)`
@@ -541,7 +600,7 @@ export class AppointmentBookingService {
     if (!claimedSlot) {
       // Refresh slots to show remaining open alternatives on the same day
       const refreshed = await this.resolveDoctorSlotsForDate({ doctor, org: orgDoc, dateInput: dateKey });
-      const openAlt = refreshed.slots.filter((s) => !s.isFull);
+      const openAlt = refreshed.slots.filter((s) => !s.isFull && !(online && s.isPast));
       const altText =
         openAlt.length > 0
           ? ` Available slots on ${dateKey}: ${openAlt
@@ -561,35 +620,48 @@ export class AppointmentBookingService {
     const remainingSeats = maxCap !== null ? Math.max(0, maxCap - bookedCount) : null;
 
     try {
-      const scopeType = finalOrgId ? "ORGANIZATION" : "DOCTOR";
-      const scopeId = finalOrgId || doctor._id;
       const dateParts = dateKey.split("-").map((n) => parseInt(n, 10));
       const normalizedApptDate = new Date(
         Date.UTC(dateParts[0] || 2026, (dateParts[1] || 1) - 1, dateParts[2] || 1)
       );
 
-      const appointmentId = await getNextAppointmentId({
-        scopeType,
-        scopeId,
-        date: normalizedApptDate,
-      });
-
-      const appointment = await Appointment.create({
+      const notes = input.notes.trim() + (input.patientAgeText ? ` (Age: ${input.patientAgeText})` : "");
+      const visitKey = chatbot ? createHash("sha256").update(JSON.stringify([
+        String(doctor._id), dateKey, matchedSlot.slotKey, input.patientPhone.replace(/\D/g, "").slice(-10),
+        input.patientName.trim().toLowerCase().replace(/\s+/g, " "),
+      ])).digest("hex") : undefined;
+      const createWithId = (appointmentId: string) => Appointment.create({
+        ...(input.source === "AI_CHATBOT" && input.chatbotBookingKey
+          ? { _id: new mongoose.Types.ObjectId(input.chatbotBookingKey) }
+          : {}),
         appointmentId,
         doctorId: doctor._id,
         organizationId: finalOrgId,
         patientName: input.patientName.trim(),
-        patientAge: Number(input.patientAge) || 30,
+        patientAge: input.patientAge,
         patientPhone: input.patientPhone.trim(),
         patientEmail: input.patientEmail?.trim() || undefined,
         appointmentDate: normalizedApptDate,
         timeSlot: matchedSlot.displayLabel,
         slotKey: matchedSlot.slotKey,
         tokenNumber,
-        notes: input.notes.trim(),
+        notes,
         source: input.source || "WEBSITE_FORM",
         status: "PENDING",
+        visitKey,
       });
+      let appointment: IAppointment | undefined;
+      for (let attempt = 0; !appointment; attempt++) {
+        try {
+          appointment = await createWithId(generateAppointmentId());
+        } catch (error: any) {
+          if (error?.code === 11000 && error.keyPattern?.visitKey) {
+            throw createApiError("This patient already has an appointment for this visit.", 409, "DUPLICATE_VISIT");
+          }
+          // Another appointment already has this random ID: draw a new one.
+          if (error?.code !== 11000 || !error.keyPattern?.appointmentId || attempt >= 4) throw error;
+        }
+      }
 
       return {
         appointment,
@@ -623,14 +695,20 @@ export class AppointmentBookingService {
   public static async releaseSlotOnCancellation(
     appointment: IAppointment,
     cancelledByRole: string
-  ): Promise<void> {
+  ): Promise<boolean> {
     const dateKey = normalizeDateKey(appointment.appointmentDate);
     const slotKey = appointment.slotKey || inferSlotKeyFromLabel(appointment.timeSlot);
 
+    // Two simultaneous cancellations must release the seat only once.
+    const cancelledAt = new Date();
+    const cancelled = await Appointment.updateOne(
+      { _id: appointment._id, status: { $ne: "CANCELLED" } },
+      { $set: { status: "CANCELLED", cancelledByRole, cancelledAt } }
+    );
     appointment.status = "CANCELLED";
     appointment.cancelledByRole = cancelledByRole;
-    appointment.cancelledAt = new Date();
-    await appointment.save();
+    appointment.cancelledAt = cancelledAt;
+    if (!cancelled.modifiedCount) return false;
 
     await SlotCounter.updateOne(
       {
@@ -667,6 +745,7 @@ export class AppointmentBookingService {
         );
       }
     }
+    return true;
   }
 
   /**

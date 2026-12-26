@@ -55,12 +55,13 @@ export function AppointmentStatusSection({
   selectedTheme,
   themeVariant = "clinical",
   title = "Appointment Status",
-  description = "Enter your Appointment ID to track real-time booking confirmation and details.",
+  description = "Enter your Appointment ID and registered mobile number to track your booking.",
   embedded = false,
 }: AppointmentStatusSectionProps) {
   const { isDark } = useWebsiteThemeMode();
   const theme = resolveThemePalette(selectedTheme);
   const [appointmentIdInput, setAppointmentIdInput] = useState("");
+  const [phoneInput, setPhoneInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<AppointmentStatusData | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -71,7 +72,11 @@ export function AppointmentStatusSection({
     if (e) e.preventDefault();
     const cleanId = appointmentIdInput.trim().toUpperCase();
     if (!cleanId) {
-      setErrorMsg("Please enter an Appointment ID (e.g. 151120261)");
+      setErrorMsg("Please enter an Appointment ID (e.g. DZ-7K4M-9QXT)");
+      return;
+    }
+    if (phoneInput.replace(/\D/g, "").length < 4) {
+      setErrorMsg("Please enter the mobile number used for this booking (or its last 4 digits)");
       return;
     }
 
@@ -83,6 +88,7 @@ export function AppointmentStatusSection({
     try {
       const res: any = await apiClient.post("/appointments/check-status", {
         appointmentId: cleanId,
+        phone: phoneInput.trim(),
         slug,
         doctorSlug,
       });
@@ -105,10 +111,15 @@ export function AppointmentStatusSection({
 
   const handleCancelAppointment = async () => {
     if (!result) return;
+    if (phoneInput.replace(/\D/g, "").length < 10) {
+      toast.error("To cancel, please enter the full mobile number used for this booking.");
+      return;
+    }
     setCancelling(true);
     try {
       const res: any = await apiClient.post("/appointments/cancel", {
         appointmentId: result.appointmentId,
+        phone: phoneInput.trim(),
         slug,
         doctorSlug,
       });
@@ -192,11 +203,12 @@ export function AppointmentStatusSection({
   const innerContent = (
     <div className="space-y-5">
             {/* Search Input Form */}
-            <form onSubmit={handleCheckStatus} className="flex flex-col sm:flex-row gap-2.5 max-w-md mx-auto">
-              <div className="relative flex-1">
+            <form onSubmit={handleCheckStatus} className="flex flex-col gap-2.5 max-w-md mx-auto">
+              <div className="relative">
                 <Input
                   type="text"
-                  placeholder="Enter Appointment ID (e.g. 151120261)"
+                  aria-label="Appointment ID"
+                  placeholder="ID (e.g. DZ-7K4M-9QXT)"
                   value={appointmentIdInput}
                   onChange={(e) => setAppointmentIdInput(e.target.value)}
                   className={cn(
@@ -215,16 +227,43 @@ export function AppointmentStatusSection({
                   autoComplete="off"
                 />
               </div>
-              <Button
-                type="submit"
-                disabled={loading}
-                className="h-10 rounded-xl font-bold text-xs sm:text-sm px-6 text-white shadow-md hover:shadow-lg transition-all shrink-0"
-                style={{
-                  backgroundColor: theme.primary,
-                }}
-              >
-                {loading ? "Checking..." : "Check Status"}
-              </Button>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <div className="relative flex-1">
+                  <Input
+                    type="tel"
+                    inputMode="tel"
+                    maxLength={20}
+                    aria-label="Mobile number used for booking"
+                    placeholder="Mobile number or last 4 digits"
+                    value={phoneInput}
+                    onChange={(e) => setPhoneInput(e.target.value)}
+                    className={cn(
+                      "text-sm pl-3.5 pr-3 h-10 rounded-xl transition-all shadow-xs",
+                      "border",
+                      "focus:border-[var(--theme-primary)] focus-visible:border-[var(--theme-primary)]",
+                      "focus:ring-2 focus:ring-[var(--theme-primary)]/30 focus-visible:ring-2 focus-visible:ring-[var(--theme-primary)]/30 focus-visible:ring-offset-0",
+                      isDark
+                        ? "text-white placeholder:text-slate-400"
+                        : "text-slate-900 placeholder:text-slate-400"
+                    )}
+                    style={{
+                      backgroundColor: isDark ? "var(--theme-inner-card-bg, #0a2e22)" : "#ffffff",
+                      borderColor: "var(--theme-card-border, rgba(5, 150, 105, 0.25))",
+                    }}
+                    autoComplete="off"
+                  />
+                </div>
+                <Button
+                  type="submit"
+                  disabled={loading}
+                  className="h-10 rounded-xl font-bold text-xs sm:text-sm px-6 text-white shadow-md hover:shadow-lg transition-all shrink-0"
+                  style={{
+                    backgroundColor: theme.primary,
+                  }}
+                >
+                  {loading ? "Checking..." : "Check Status"}
+                </Button>
+              </div>
             </form>
 
             {/* Error Message */}

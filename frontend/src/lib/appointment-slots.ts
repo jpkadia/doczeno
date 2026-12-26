@@ -9,6 +9,8 @@ export interface LiveSlotOption {
   bookedCount: number;
   remainingSeats: number | null;
   isFull: boolean;
+  /** The slot has already ended today. Patients cannot book it online. */
+  isPast?: boolean;
   currentServingToken: number;
   lastTokenNumber: number;
 }

@@ -1,4 +1,6 @@
+import { getISTDateParts } from "./appointment-schedule.service";
 import mongoose from "mongoose";
+import { findAppointmentId } from "@/utils/appointment-id";
 import {
   ChatbotConversation,
   IPendingAction,
@@ -40,6 +42,25 @@ const getPlatformOrHospitalDetailsArgsSchema = z.object({
   includeCustomDomains: z.boolean().optional(),
   organizationStatus: z.enum(["ACTIVE", "INACTIVE", "SUSPENDED"]).optional(),
 });
+
+function literalFilter(text: string) {
+  return { $regex: text.trim().replace(/[.*+?^$()|[\]\\]/g, "\\$&"), $options: "i" };
+}
+
+// Render authorized rows locally. A model never needs to see the returned
+// patient names, numbers or reasons, or generate an appointment identifier.
+function appointmentRows(result: { totalMatching: number; appointments: any[] }, message: string) {
+  const label = {
+    ENGLISH: "Matching appointments", HINDI_SCRIPT: "मिली अपॉइंटमेंट", GUJARATI_SCRIPT: "મળેલી એપોઇન્ટમેન્ટ",
+    GUJLISH: "Maleli appointments", HINGLISH: "Mili hui appointments",
+  }[detectLanguage(message)];
+  const rows = result.appointments.map(a => [
+    "ID " + a.appointmentId, a.tokenNumber ? "Token #" + a.tokenNumber : null, a.status,
+    a.patientName, a.patientAge, a.patientPhone, a.doctorName, a.date, a.timeSlot, a.source,
+    /\b(reason|notes?|symptoms?|problem)\b|कारण|કારણ/i.test(message) ? a.notes : null,
+  ].filter(Boolean).join(" · "));
+  return sanitizeToPlainText([label + " – " + result.totalMatching, ...rows].join("\n"));
+}
 
 function toObjectIdSafe(val: any): mongoose.Types.ObjectId | null {
   if (!val) return null;
@@ -145,6 +166,8 @@ export function detectLanguage(text: string): SupportedLanguage {
     /\b(theek|thik|accha|achha|sahi|galat)\b/i,
     /\b(shukriya|dhanyawad|dhanyavaad|bahut)\b/i,
     /\b(kripya|madad|sahayata)\b/i,
+    /\b(ka|ki|ke|liye|dard|bukhar|karwana|karwani|dikkat|takleef)\b/i,
+    /\b(?:ko|kijiye|dijiye)\b|\bkar\s+(?:do|de|dena)\b/i,
     /\b(alvida)\b/i,
   ];
   if (hinglishPatterns.some((pattern) => pattern.test(lower))) {
@@ -345,7 +368,7 @@ export function isDateOrDayQuery(message: string): boolean {
 export function getRealDateAndDayReply(message: string): string {
   const norm = message.trim().toLowerCase();
   const lang = detectLanguage(message);
-  const now = new Date();
+  const now = new Date(getISTDateParts().dateStr + "T12:00:00");
 
   const daysEn = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
   const daysHi = ["Ravivar", "Somwar", "Mangalwar", "Budhwar", "Guruwar", "Shukrawar", "Shaniwar"];
@@ -376,8 +399,8 @@ export function getRealDateAndDayReply(message: string): string {
   parso.setDate(parso.getDate() + 2);
   const parsoInfo = formatInfo(parso);
 
-  const isTomorrow = /\b(kal|tomorrow|kaale|આવતીકાલે|આવતીકાલ|कल)\b/i.test(norm) && !/\b(aaj|today|aaje|આજે|आज)\b/i.test(norm);
-  const isParso = /\b(parso|parson|parme|day after tomorrow|પરમ|परसों)\b/i.test(norm);
+  const isParso = /\b(parso|parson|parme|day after tomorrow)\b|પરમ|परसों/i.test(norm);
+  const isTomorrow = !isParso && /\b(kal|tomorrow|kaale)\b|આવતીકાલ|कल/i.test(norm) && !/\b(aaj|today|aaje)\b|આજે|आज/i.test(norm);
 
   if (lang === "ENGLISH") {
     if (isTomorrow) {
@@ -670,7 +693,8 @@ export class AdminAssistantService {
   private getClient(): GoogleGenAI {
     if (!this.client) {
       const env = getEnv();
-      const apiKey = env.GEMINI_API_KEY || "mock-gemini-api-key-for-test";
+      const apiKey = env.GEMINI_API_KEY;
+      if (!apiKey) throw new Error("Gemini is unavailable");
       this.client = new GoogleGenAI({ apiKey });
     }
     return this.client;
@@ -688,7 +712,9 @@ export class AdminAssistantService {
     const candidateModels = getOrderedCandidateModels(this.model);
 
     let lastError: any = null;
+    const deadline = Date.now() + 10000;
     for (const modelName of candidateModels) {
+      if (Date.now() >= deadline) break;
       const startTime = Date.now();
       try {
         const config: any = {
@@ -699,16 +725,14 @@ export class AdminAssistantService {
         if (params.tools) {
           config.tools = params.tools;
         }
-        if (!modelName.toLowerCase().includes("lite")) {
-          config.thinkingConfig = { thinkingBudget: 0 };
-        }
+
 
         const res = await generateContentBounded({
           client,
           model: modelName,
           contents: params.contents,
           config,
-          timeoutMs: 10000,
+          timeoutMs: Math.min(6000, deadline - startTime),
         });
 
         markModelHealthy(modelName);
@@ -766,7 +790,6 @@ export class AdminAssistantService {
       viaWebsite,
       viaChatbot,
       viaAdmin,
-      recent,
     ] = await Promise.all([
       Appointment.countDocuments(filter),
       Appointment.countDocuments({ ...filter, status: "PENDING" }),
@@ -777,13 +800,6 @@ export class AdminAssistantService {
       Appointment.countDocuments({ ...filter, source: "WEBSITE_FORM" }),
       Appointment.countDocuments({ ...filter, source: "AI_CHATBOT" }),
       Appointment.countDocuments({ ...filter, source: { $in: ["SLUG_ADMIN", "WALK_IN"] } }),
-      Appointment.find(filter)
-        .populate("doctorId", "doctorName specialization")
-        .populate("organizationId", "name slug")
-        .sort({ appointmentDate: -1, createdAt: -1 })
-        .limit(25)
-        .select("appointmentId tokenNumber patientName patientAge patientPhone appointmentDate timeSlot status source notes doctorId organizationId createdAt")
-        .lean(),
     ]);
 
     return {
@@ -796,26 +812,11 @@ export class AdminAssistantService {
         patientNotCome: notCome,
         bySource: { websiteForm: viaWebsite, aiChatbot: viaChatbot, adminWalkIn: viaAdmin },
       },
-      recent: recent.map((a: any) => ({
-        appointmentId: a.appointmentId,
-        tokenNumber: a.tokenNumber ?? null,
-        patientName: a.patientName,
-        patientAge: a.patientAge,
-        patientPhone: a.patientPhone,
-        doctorName: a.doctorId?.doctorName ? `Dr. ${a.doctorId.doctorName}` : "N/A",
-        hospitalName: a.organizationId?.name || null,
-        date: a.appointmentDate ? new Date(a.appointmentDate).toISOString().split("T")[0] : "N/A",
-        timeSlot: a.timeSlot,
-        status: a.status,
-        source: a.source || "WEBSITE_FORM",
-        notes: a.notes,
-      })),
     };
   }
 
   /**
-   * Builds a fast, real-time, strictly tenant-isolated administrative snapshot so 95%+ queries
-   * answer accurately in a single LLM pass (~1s) with zero hallucination.
+   * Build a role-scoped snapshot of operational data and aggregate counts only.
    */
   private async buildLiveAdminSnapshot(user: AuthUserPayload): Promise<string> {
     if (user.role === UserRole.SUPERADMIN) {
@@ -913,7 +914,6 @@ export class AdminAssistantService {
           oldCaseFee: d.oldCaseFee ?? "N/A",
           chatbotBooking: d.isChatbotBookingEnabled !== false,
         })),
-        recentAppointments: appts.recent,
       };
       return JSON.stringify(snapshot);
     }
@@ -986,7 +986,6 @@ export class AdminAssistantService {
           urlSlug: org?.slug && d.slug ? `/${org.slug}/${d.slug}` : d.slug,
         })),
         appointmentsSummary: appts.counts,
-        recentAppointments: appts.recent,
       };
       return JSON.stringify(snapshot);
     }
@@ -1032,7 +1031,6 @@ export class AdminAssistantService {
             }
           : null,
         appointmentsSummary: appts.counts,
-        recentAppointments: appts.recent,
       };
       return JSON.stringify(snapshot);
     }
@@ -1049,6 +1047,9 @@ export class AdminAssistantService {
     args: Record<string, any>,
     user: AuthUserPayload
   ): Promise<{ result: any }> {
+    if (![UserRole.ONLY_DOCTOR, UserRole.HOSPITAL_DOCTOR, UserRole.HOSPITAL_ADMIN, UserRole.SUPERADMIN].includes(user.role)) {
+      throw new Error("Unsupported assistant role");
+    }
     switch (toolName) {
       case "searchAppointments": {
         const parsed = searchAppointmentsArgsSchema.safeParse(args);
@@ -1067,8 +1068,13 @@ export class AdminAssistantService {
         if (parsed.data.status) {
           filter.status = parsed.data.status;
         }
-        if (parsed.data.search) {
-          const safeRegex = { $regex: parsed.data.search.trim(), $options: "i" };
+        const reference = parsed.data.search ? findAppointmentId(parsed.data.search) : null;
+        if (reference) {
+          filter.appointmentId = reference;
+        } else if (parsed.data.search && /^\d{9,14}$/.test(parsed.data.search)) {
+          filter.$or = [{ appointmentId: parsed.data.search }, { patientPhone: parsed.data.search }];
+        } else if (parsed.data.search) {
+          const safeRegex = literalFilter(parsed.data.search);
           filter.$or = [
             { patientName: safeRegex },
             { patientPhone: safeRegex },
@@ -1077,7 +1083,7 @@ export class AdminAssistantService {
         }
         if (parsed.data.doctorName && (user.role === UserRole.HOSPITAL_ADMIN || user.role === UserRole.SUPERADMIN)) {
           const docFilter: Record<string, any> = {
-            doctorName: { $regex: parsed.data.doctorName.trim(), $options: "i" },
+            doctorName: literalFilter(parsed.data.doctorName),
           };
           if (user.organizationId) {
             docFilter.organizationId = new mongoose.Types.ObjectId(user.organizationId);
@@ -1093,7 +1099,7 @@ export class AdminAssistantService {
             .populate("organizationId", "name")
             .sort({ appointmentDate: -1, createdAt: -1 })
             .limit(limit)
-            .select("appointmentId patientName patientAge patientPhone appointmentDate timeSlot status source notes doctorId organizationId")
+            .select("appointmentId tokenNumber patientName patientAge patientPhone appointmentDate timeSlot status source notes doctorId organizationId")
             .lean(),
         ]);
 
@@ -1102,6 +1108,7 @@ export class AdminAssistantService {
             totalMatching,
             appointments: items.map((a: any) => ({
               appointmentId: a.appointmentId,
+              tokenNumber: a.tokenNumber,
               patientName: a.patientName,
               patientAge: a.patientAge,
               patientPhone: a.patientPhone,
@@ -1132,7 +1139,7 @@ export class AdminAssistantService {
 
         if (parsed.data.status) query.status = parsed.data.status;
         if (parsed.data.specialization) {
-          query.specialization = { $regex: parsed.data.specialization.trim(), $options: "i" };
+          query.specialization = literalFilter(parsed.data.specialization);
         }
 
         const doctors = await Doctor.find(query)
@@ -1253,6 +1260,9 @@ export class AdminAssistantService {
     let conversation = await ChatbotConversation.findOne({
       sessionId,
       conversationType: "ADMIN",
+      userId: toObjectIdSafe(user.userId),
+      doctorId: toObjectIdSafe(user.doctorProfileId),
+      organizationId: toObjectIdSafe(user.organizationId),
     });
 
     if (!conversation) {
@@ -1309,11 +1319,27 @@ export class AdminAssistantService {
       return { response: refusalReply, sessionId, pendingConfirmation: null };
     }
 
-    // 5. Load real-time role-scoped snapshot from MongoDB in parallel (~20ms)
+    const lookup = message.match(/^(?:(?:show|find|search|check|status|details|patient|appointment|booking|id|for|of|phone|number|mobile|ka|ki|batao|dikhao|hai|kya)[\s:#-]*)*(\d{9,14}|DZ[\s-]?[2-9A-Z]{4}[\s-]?[2-9A-Z]{4})(?:\s+(?:ka|ki|status|details|batao|dikhao|hai|kya))*[?.!]*$/i);
+    const list = message.match(/^(?:show |list |give me )?(?:the )?(?:last |latest |recent )?(\d{1,2} )?(pending |confirmed |completed |cancelled )?appointments?[?.!]*$/i);
+    const count = message.match(/^(?:how many|total|count(?: of)?)\s+(?:(pending|confirmed|completed|cancelled)\s+)?appointments?(?: are there)?[?.!]*$/i);
+    if (lookup || list || count) {
+      const status = (list?.[2] || count?.[1])?.trim().toUpperCase();
+      const { result } = await this.executeTool("searchAppointments", {
+        search: lookup?.[1], status, limit: count ? 1 : Math.min(50, Number(list?.[1]) || 10),
+      }, user);
+      const response = count ? (status || "Total") + " appointments – " + result.totalMatching : appointmentRows(result, message);
+      conversation.messages.push({ role: "user", content: message, timestamp: new Date() });
+      conversation.messages.push({ role: "assistant", content: response, timestamp: new Date() });
+      await conversation.save();
+      return { response, sessionId, pendingConfirmation: null };
+    }
+
+    // Only operational totals belong in model context.
     const liveSnapshotJson = await this.buildLiveAdminSnapshot(user);
 
     const now = new Date();
     const currentDateStr = now.toLocaleDateString("en-IN", {
+      timeZone: "Asia/Kolkata",
       weekday: "long",
       year: "numeric",
       month: "long",
@@ -1325,6 +1351,7 @@ export class AdminAssistantService {
     // Include up to last 4 turns for natural follow-up questions
     const recentHistoryText = conversation.messages
       .slice(-6)
+      .filter(m => !/\d{7,}|\b(?:patient|appointment|appointments|booking|notes?|phone|mobile)\b|अपॉइंटमेंट|એપોઇન્ટમેન્ટ/i.test(m.content))
       .map((m) => `${m.role === "user" ? "Admin" : "Assistant"}: ${m.content}`)
       .join("\n");
 
@@ -1375,7 +1402,7 @@ STRICT SCOPE BOUNDARY (NO EXTERNAL WORLD OR MEDICAL REMEDIES):
 
 ACCURACY, SPEED & FORMATTING RULES:
 1. ZERO HALLUCINATION: Report ONLY exact names, numbers, fees, timings, appointment IDs, phone numbers, and active/deactive statuses present in <LIVE_ADMIN_DATA_SNAPSHOT> or tool results. If a list is empty or 0, clearly say so.
-2. Answer directly and concisely from <LIVE_ADMIN_DATA_SNAPSHOT> whenever the answer is already there (fast single-step response). Call a read-only tool ONLY if you need filtered search across older appointments or more doctors beyond the snapshot.
+2. Answer directly and concisely from <LIVE_ADMIN_DATA_SNAPSHOT> whenever the answer is already there (fast single-step response). For individual appointments always call searchAppointments. Never invent a record. Use listDoctors for doctors beyond the snapshot.
 3. Output ONLY pure plain text: NO bold (** or __), NO italic (* or _), NO markdown headers (#), NO HTML tags, NO emojis. Use simple numbered lines (1., 2., 3.) or plain dashes (-).
 `.trim();
 
@@ -1407,6 +1434,12 @@ ACCURACY, SPEED & FORMATTING RULES:
         const toolArgs = (fc.args as Record<string, any>) || {};
 
         const toolExecution = await this.executeTool(toolName, toolArgs, user);
+        if (toolName === "searchAppointments") {
+          const response = appointmentRows(toolExecution.result, message);
+          conversation.messages.push({ role: "assistant", content: response, timestamp: new Date() });
+          await conversation.save();
+          return { response, sessionId, pendingConfirmation: null };
+        }
         const resultString = JSON.stringify(toolExecution.result, null, 2);
 
         const followUp = await this.generateContentWithFallback({
@@ -1461,10 +1494,8 @@ ACCURACY, SPEED & FORMATTING RULES:
         sessionId,
         pendingConfirmation: null,
       };
-    } catch (err: any) {
-      const errorReply = sanitizeToPlainText(
-        `Error fetching admin information: ${err?.message || "Please try again."}`
-      );
+    } catch {
+      const errorReply = "Unable to verify the requested information right now. Please try again.";
       conversation.messages.push({
         role: "assistant",
         content: errorReply,

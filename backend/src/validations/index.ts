@@ -116,5 +116,5 @@ export const appointmentCreateSchema = z.object({
   appointmentDate: z.coerce.date(),
   timeSlot: z.string().min(1, "Time slot is required"),
   notes: z.string().min(2, "Patient medical concern / reason for visit is required"),
-  source: z.string().optional(),
+  source: z.enum(["WEBSITE_FORM", "SLUG_ADMIN", "WALK_IN"]).optional(),
 });

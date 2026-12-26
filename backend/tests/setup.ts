@@ -1,15 +1,9 @@
+import { isLocalHost, outsideCalls } from "./helpers/offline"; // First: isolates the environment before application modules load.
 import mongoose from "mongoose";
 import { MongoMemoryServer } from "mongodb-memory-server";
-import { beforeAll, afterAll } from "vitest";
+import { beforeAll, beforeEach, afterAll, expect, vi } from "vitest";
 
 let mongoServer: MongoMemoryServer;
-
-// Configure isolated test environment BEFORE importing application modules
-process.env.NODE_ENV = "test";
-process.env.MONGODB_URI = process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/doczeno-vitest-placeholder";
-process.env.AUTH_SECRET = "doczeno-vitest-integration-secret-32chars";
-process.env.FRONTEND_URL = "http://localhost:3000";
-process.env.GEMINI_API_KEY = "";
 
 beforeAll(async () => {
   mongoServer = await MongoMemoryServer.create();
@@ -19,6 +13,18 @@ beforeAll(async () => {
   if (mongoose.connection.readyState === 0) {
     await mongoose.connect(uri);
   }
+  // Tests delete everything between cases, so they may only ever hold a throwaway database.
+  if (!isLocalHost(mongoose.connection.host) || String(mongoose.connection.port) !== new URL(uri).port) {
+    await mongoose.disconnect();
+    throw new Error("Tests are connected to a database that is not the temporary one. Nothing was changed.");
+  }
+});
+
+// Today's consultation slots must still be open whatever time the suite is started,
+// so every test begins at 08:30 India time on the current date.
+beforeEach(() => {
+  const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date(today + "T08:30:00+05:30") });
 });
 
 afterAll(async () => {
@@ -28,6 +34,7 @@ afterAll(async () => {
   if (mongoServer) {
     await mongoServer.stop();
   }
+  expect(outsideCalls, "A test tried to reach an outside service").toEqual([]);
 });
 
 export async function clearTestDatabase(): Promise<void> {

@@ -157,7 +157,7 @@ export function AppointmentDialog({
         if (cancelled) return;
         const list = res?.slots || [];
         setLiveSlots(list);
-        const firstAvailable = list.find((s) => !s.isFull);
+        const firstAvailable = list.find((s) => !s.isFull && !s.isPast);
         if (firstAvailable) {
           setSelectedTimeSlot(firstAvailable.displayLabel);
         } else if (list[0]) {
@@ -259,6 +259,10 @@ export function AppointmentDialog({
     }
 
     const chosenSlotObj = liveSlots.find((s) => s.displayLabel === selectedTimeSlot);
+    if (chosenSlotObj?.isPast) {
+      toast.error("This time slot has ended for today. Please choose another slot or date.");
+      return;
+    }
     if (chosenSlotObj?.isFull) {
       toast.error("Selected time slot is FULL. Please choose another available slot or date.");
       return;
@@ -823,10 +827,10 @@ export function AppointmentDialog({
                         <option
                           key={sl.slotKey}
                           value={sl.displayLabel}
-                          disabled={sl.isFull}
+                          disabled={sl.isFull || sl.isPast}
                           className={isDark ? "bg-slate-900 text-white" : "bg-white text-slate-900"}
                         >
-                          {formatSlotSelectLabel(sl)}
+                          {sl.isPast ? `${sl.displayLabel} — ENDED` : formatSlotSelectLabel(sl)}
                         </option>
                       ))}
                     </select>

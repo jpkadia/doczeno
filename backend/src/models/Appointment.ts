@@ -17,6 +17,8 @@ export interface IAppointment extends Document {
   source?: string;
   cancelledByRole?: string | null;
   cancelledAt?: Date | null;
+  /** Fingerprint of doctor, day, slot and patient for chatbot bookings. See the unique index below. */
+  visitKey?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -49,7 +51,8 @@ const AppointmentSchema = new Schema<IAppointment>(
     patientAge: {
       type: Number,
       required: true,
-      min: 1,
+      // 0 is a baby under one year; the exact age is kept in the notes.
+      min: 0,
       max: 120,
     },
     patientPhone: {
@@ -106,12 +109,28 @@ const AppointmentSchema = new Schema<IAppointment>(
       type: Date,
       default: null,
     },
+    visitKey: {
+      type: String,
+      select: false,
+    },
   },
   {
     timestamps: true,
   }
 );
 
+// Random IDs are unique platform-wide. Older sequential IDs repeat between clinics
+// and sort before "DZ-", so they stay outside this index.
+AppointmentSchema.index(
+  { appointmentId: -1 },
+  { name: "appointment_reference_unique", unique: true, partialFilterExpression: { appointmentId: { $gte: "DZ-" } } }
+);
+// Two chats that confirm the same visit at the same moment both start as PENDING, so the
+// database accepts only one. Cancelled visits and records without a key are not affected.
+AppointmentSchema.index(
+  { visitKey: 1 },
+  { name: "appointment_visit_unique", unique: true, partialFilterExpression: { visitKey: { $type: "string" }, status: "PENDING" } }
+);
 AppointmentSchema.index({ appointmentId: 1, doctorId: 1 });
 AppointmentSchema.index({ appointmentId: 1, organizationId: 1 });
 AppointmentSchema.index({ doctorId: 1, appointmentDate: 1, timeSlot: 1 });
