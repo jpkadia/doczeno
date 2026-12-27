@@ -55,7 +55,7 @@ export function AppointmentStatusSection({
   selectedTheme,
   themeVariant = "clinical",
   title = "Appointment Status",
-  description = "Enter your Appointment ID and registered mobile number to track your booking.",
+  description = "Enter your Appointment ID or your full registered mobile number to track your booking.",
   embedded = false,
 }: AppointmentStatusSectionProps) {
   const { isDark } = useWebsiteThemeMode();
@@ -63,46 +63,55 @@ export function AppointmentStatusSection({
   const [appointmentIdInput, setAppointmentIdInput] = useState("");
   const [phoneInput, setPhoneInput] = useState("");
   const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState<AppointmentStatusData | null>(null);
+  // One mobile number may have several visits, for example a family's.
+  const [results, setResults] = useState<AppointmentStatusData[]>([]);
+  const [foundByPhone, setFoundByPhone] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [showConfirmCancel, setShowConfirmCancel] = useState(false);
 
   const handleCheckStatus = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    const cleanId = appointmentIdInput.trim().toUpperCase();
-    if (!cleanId) {
-      setErrorMsg("Please enter an Appointment ID (e.g. DZ-7K4M-9QXT)");
+    let cleanId = appointmentIdInput.trim().toUpperCase();
+    let phone = phoneInput.trim();
+    // A mobile number typed into the ID box is still a mobile number.
+    if (!phone && /^(?:\+?91)?[6-9]\d{9}$/.test(cleanId.replace(/[\s-]/g, ""))) {
+      phone = cleanId;
+      cleanId = "";
+    }
+    if (!cleanId && !phone) {
+      setErrorMsg("Please enter your Appointment ID (e.g. DZ-7K4M-9QXT) or your full mobile number");
       return;
     }
-    if (phoneInput.replace(/\D/g, "").length < 4) {
-      setErrorMsg("Please enter the mobile number used for this booking (or its last 4 digits)");
+    if (!cleanId && phone.replace(/\D/g, "").length < 10) {
+      setErrorMsg("Please enter the full 10-digit mobile number used for this booking");
       return;
     }
 
     setLoading(true);
     setErrorMsg(null);
-    setResult(null);
+    setResults([]);
     setShowConfirmCancel(false);
 
     try {
       const res: any = await apiClient.post("/appointments/check-status", {
-        appointmentId: cleanId,
-        phone: phoneInput.trim(),
+        ...(cleanId ? { appointmentId: cleanId } : {}),
+        ...(phone ? { phone } : {}),
         slug,
         doctorSlug,
       });
 
       if (res?.success && res.data) {
-        setResult(res.data);
+        setResults(res.appointments ?? [res.data]);
+        setFoundByPhone(res.foundBy === "PHONE");
       } else {
-        setErrorMsg("Appointment not found. Please verify your Appointment ID.");
+        setErrorMsg("Appointment not found. Please check what you entered.");
       }
     } catch (err: any) {
       const msg =
         err?.response?.data?.error ||
         err?.message ||
-        "Could not find an appointment with this ID under this clinic/hospital.";
+        "Could not find an appointment under this clinic/hospital.";
       setErrorMsg(msg);
     } finally {
       setLoading(false);
@@ -110,7 +119,8 @@ export function AppointmentStatusSection({
   };
 
   const handleCancelAppointment = async () => {
-    if (!result) return;
+    const result = results[0];
+    if (!result || foundByPhone) return;
     if (phoneInput.replace(/\D/g, "").length < 10) {
       toast.error("To cancel, please enter the full mobile number used for this booking.");
       return;
@@ -126,7 +136,7 @@ export function AppointmentStatusSection({
 
       if (res?.success) {
         toast.success(res?.message || "Appointment successfully cancelled.");
-        setResult((prev) => (prev ? { ...prev, status: "CANCELLED" } : null));
+        setResults([{ ...result, status: "CANCELLED" }]);
         setShowConfirmCancel(false);
       } else {
         toast.error(res?.error || "Could not cancel appointment.");
@@ -234,7 +244,7 @@ export function AppointmentStatusSection({
                     inputMode="tel"
                     maxLength={20}
                     aria-label="Mobile number used for booking"
-                    placeholder="Mobile number or last 4 digits"
+                    placeholder="or mobile number"
                     value={phoneInput}
                     onChange={(e) => setPhoneInput(e.target.value)}
                     className={cn(
@@ -275,8 +285,9 @@ export function AppointmentStatusSection({
             )}
 
             {/* Search Result Card */}
-            {result && (
+            {results.map((result, index) => (
               <div
+                key={index}
                 className={cn(
                   "rounded-2xl border p-5 sm:p-6 space-y-5 animate-in fade-in-50 shadow-md",
                   isDark ? "text-slate-100" : "text-slate-800"
@@ -407,7 +418,12 @@ export function AppointmentStatusSection({
                 </div>
 
                 {/* Patient Self-Cancellation & Lock States */}
-                {(result.status === "PENDING" || result.status === "CONFIRMED") && (
+                {foundByPhone && (result.status === "PENDING" || result.status === "CONFIRMED") && (
+                  <p className={cn("pt-4 border-t text-xs", isDark ? "border-slate-700 text-slate-400" : "border-slate-200 text-slate-600")}>
+                    To cancel this visit, search with your Appointment ID and mobile number together.
+                  </p>
+                )}
+                {!foundByPhone && (result.status === "PENDING" || result.status === "CONFIRMED") && (
                   <div className={cn("pt-4 border-t", isDark ? "border-slate-700" : "border-slate-200")}>
                     {!showConfirmCancel ? (
                       <div
@@ -503,7 +519,7 @@ export function AppointmentStatusSection({
                   </div>
                 )}
               </div>
-            )}
+            ))}
     </div>
   );
 

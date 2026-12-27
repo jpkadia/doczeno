@@ -4,6 +4,7 @@ import { Appointment, AppointmentAccessAttempt, Doctor, Organization, Website, t
 import { WebsiteType } from "@/types";
 import { appointmentIdVariants } from "@/utils/appointment-id";
 import { normalizeTenantSlugs } from "@/utils/slug";
+import { getISTDateParts } from "./appointment-schedule.service";
 import { AppointmentBookingService } from "./appointment-booking.service";
 import { logAuditEvent } from "./audit.service";
 
@@ -16,12 +17,15 @@ const LOCK_MS = 15 * 60 * 1000;
 const MAX_PER_APPOINTMENT = 5;
 // Clinic Wi-Fi and mobile networks put many patients behind one address.
 const MAX_PER_IP = 20;
+// A mobile number is not a secret, so searches by number are counted even when they succeed.
+const MAX_PHONE_SEARCHES_PER_IP = 30;
+const MAX_PHONE_RESULTS = 10;
 
 export type AccessFailure = "PHONE_REQUIRED" | "NOT_MATCHED" | "LOCKED";
 export type AccessResult = { ok: true; appointment: IAppointment } | { ok: false; code: AccessFailure };
 
 const secretHash = (value: string) => createHmac("sha256", getEnv().AUTH_SECRET).update(value).digest();
-const attemptKey = (kind: "appt" | "ip", value: string) => kind + ":" + secretHash(kind + value).toString("hex").slice(0, 40);
+const attemptKey = (kind: "appt" | "ip" | "tel", value: string) => kind + ":" + secretHash(kind + value).toString("hex").slice(0, 40);
 
 /** Counts the attempt before checking it, so parallel guesses cannot exceed the limit. */
 async function reserveAttempt(key: string, limit: number): Promise<boolean> {
@@ -81,6 +85,42 @@ export async function verifyPatientAccess(params: {
     ipKey ? AppointmentAccessAttempt.updateOne({ _id: ipKey, count: { $gt: 0 } }, { $inc: { count: -1 } }) : null,
   ]);
   return { ok: true, appointment };
+}
+
+export type SearchResult = { ok: true; by: "ID" | "PHONE"; appointments: IAppointment[] } | { ok: false; code: AccessFailure | "NO_VISIT" };
+
+/**
+ * Website status form: the ID or the full mobile number is enough to READ a status.
+ * - A DZ ID is random, so knowing it is proof. Older IDs can be guessed and still need the number.
+ * - A mobile number may be known to others. The owner accepts that it opens the visits from today on.
+ */
+export async function findForStatusForm(params: {
+  appointmentId?: string; phone?: string; scope: Record<string, unknown>; ip?: string;
+}): Promise<SearchResult> {
+  const typedId = params.appointmentId?.trim() ?? "", phone = params.phone?.trim() ?? "";
+  if (typedId && phone) {
+    const access = await verifyPatientAccess({ appointmentId: typedId, phone, scope: params.scope, level: "VIEW", ip: params.ip });
+    return access.ok ? { ok: true, by: "ID", appointments: [access.appointment] } : access;
+  }
+  if (typedId) {
+    const [id] = appointmentIdVariants(typedId);
+    if (!id?.startsWith("DZ-")) return { ok: false, code: "PHONE_REQUIRED" };
+    const ipKey = params.ip ? attemptKey("ip", params.ip) : null;
+    if (ipKey && !(await reserveAttempt(ipKey, MAX_PER_IP))) return { ok: false, code: "LOCKED" };
+    const appointment = await Appointment.findOne({ $and: [params.scope, { appointmentId: id }] });
+    if (!appointment) return { ok: false, code: "NOT_MATCHED" };
+    if (ipKey) await AppointmentAccessAttempt.updateOne({ _id: ipKey, count: { $gt: 0 } }, { $inc: { count: -1 } });
+    return { ok: true, by: "ID", appointments: [appointment] };
+  }
+  const digits = phone.replace(/\D/g, "").replace(/^(?:0|91)(?=\d{10}$)/, "");
+  if (digits.length !== 10) return { ok: false, code: "PHONE_REQUIRED" };
+  if (params.ip && !(await reserveAttempt(attemptKey("tel", params.ip), MAX_PHONE_SEARCHES_PER_IP))) return { ok: false, code: "LOCKED" };
+  // Numbers are stored as typed, for example "+91 98765 43210".
+  const appointments = await Appointment.find({ $and: [params.scope, {
+    patientPhone: { $regex: "^\\D*(?:0|91)?\\D*" + digits.split("").join("\\D*") + "\\D*$" },
+    appointmentDate: { $gte: new Date(getISTDateParts().dateStr + "T00:00:00.000Z") },
+  }] }).sort({ appointmentDate: 1, createdAt: 1 }).limit(MAX_PHONE_RESULTS);
+  return appointments.length ? { ok: true, by: "PHONE", appointments } : { ok: false, code: "NO_VISIT" };
 }
 
 /** "Ramesh Modi" -> "R**** M****" */

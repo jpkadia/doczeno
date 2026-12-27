@@ -1,5 +1,5 @@
 import { Router, Request, Response, NextFunction } from "express";
-import { Appointment, Website, Organization, Doctor, SlotCounter } from "@/models";
+import { Appointment, Website, Organization, Doctor, SlotCounter, type IAppointment } from "@/models";
 import { appointmentCreateSchema } from "@/validations";
 import { requireAuthenticatedUser } from "@/middleware/auth";
 import { requireDoctorAccess } from "@/middleware/rbac";
@@ -11,9 +11,9 @@ import { createRateLimiter } from "@/middleware/rate-limiter";
 import { getRateLimitIp } from "@/utils/client-info";
 import {
   cancelByPatient,
-  maskName,
   resolveStatusBoxScope,
   verifyPatientAccess,
+  findForStatusForm,
   type AccessFailure,
 } from "@/services/appointment-access.service";
 import {
@@ -378,50 +378,67 @@ async function openPatientAppointment(req: Request, res: Response, level: "VIEW"
   return access.appointment;
 }
 
+/** What the status form shows: the whole visit, also in a search by number (the owner's decision). Contact details are not repeated. */
+async function publicStatus(appointment: IAppointment) {
+  await appointment.populate([
+    { path: "doctorId", select: "doctorName specialization" },
+    { path: "organizationId", select: "name" },
+  ]);
+  const docObj = appointment.doctorId as any;
+  const orgObj = appointment.organizationId as any;
+  const queueInfo = await AppointmentBookingService.getAppointmentLiveQueueStatus({
+    doctorId: docObj?._id ?? appointment.doctorId,
+    appointmentDate: appointment.appointmentDate,
+    timeSlot: appointment.timeSlot,
+    slotKey: appointment.slotKey,
+    tokenNumber: appointment.tokenNumber,
+    status: appointment.status,
+  });
+  return {
+    appointmentId: appointment.appointmentId,
+    tokenNumber: appointment.tokenNumber ?? null,
+    slotKey: appointment.slotKey || queueInfo.slotKey,
+    status: appointment.status,
+    patientName: appointment.patientName,
+    patientAge: appointment.patientAge,
+    notes: appointment.notes || undefined,
+    doctorName: docObj?.doctorName || "Doctor",
+    doctorSpecialization: docObj?.specialization || "General Medicine",
+    hospitalName: orgObj?.name || undefined,
+    appointmentDate: appointment.appointmentDate,
+    timeSlot: appointment.timeSlot,
+    createdAt: appointment.createdAt,
+    queueInfo,
+  };
+}
+
 /**
  * POST /api/v1/appointments/check-status
- * Public: Appointment ID + last 4 digits (or all 10) of the booking mobile number
+ * Public: the Appointment ID, or the full booking mobile number, or both.
+ * `data` is the first visit; `appointments` holds all of them, because a family may share one number.
  */
 appointmentRouter.post(
   "/check-status",
   statusBoxLimiter,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const appointment = await openPatientAppointment(req, res, "VIEW");
-      if (!appointment) return;
-      await appointment.populate([
-        { path: "doctorId", select: "doctorName specialization" },
-        { path: "organizationId", select: "name" },
-      ]);
-      const docObj = appointment.doctorId as any;
-      const orgObj = appointment.organizationId as any;
-      const queueInfo = await AppointmentBookingService.getAppointmentLiveQueueStatus({
-        doctorId: docObj?._id ?? appointment.doctorId,
-        appointmentDate: appointment.appointmentDate,
-        timeSlot: appointment.timeSlot,
-        slotKey: appointment.slotKey,
-        tokenNumber: appointment.tokenNumber,
-        status: appointment.status,
-      });
-
-      // Age, reason for visit and the full name stay with the clinic.
-      res.status(200).json({
-        success: true,
-        data: {
-          appointmentId: appointment.appointmentId,
-          tokenNumber: appointment.tokenNumber ?? null,
-          slotKey: appointment.slotKey || queueInfo.slotKey,
-          status: appointment.status,
-          patientName: maskName(appointment.patientName),
-          doctorName: docObj?.doctorName || "Doctor",
-          doctorSpecialization: docObj?.specialization || "General Medicine",
-          hospitalName: orgObj?.name || undefined,
-          appointmentDate: appointment.appointmentDate,
-          timeSlot: appointment.timeSlot,
-          createdAt: appointment.createdAt,
-          queueInfo,
-        },
-      });
+      const { appointmentId, slug, doctorSlug, phone } = req.body ?? {};
+      const fail = (status: number, error: string, code: string) => { res.status(status).json({ success: false, error, code }); };
+      const text = (value: unknown) => (typeof value === "string" || typeof value === "number" ? String(value).trim().slice(0, 40) : "");
+      const id = text(appointmentId), mobile = text(phone);
+      if (!id && !mobile) return fail(400, "Please enter your Appointment ID or the full mobile number used for the booking.", "INVALID_APPOINTMENT_ID");
+      if (!slug || typeof slug !== "string") return fail(400, "Website slug is required", "INVALID_SLUG");
+      const tenant = await resolveStatusBoxScope(slug, doctorSlug ? String(doctorSlug) : undefined);
+      if (!("scope" in tenant)) return fail(tenant.status, tenant.error, tenant.code);
+      const found = await findForStatusForm({ appointmentId: id, phone: mobile, scope: tenant.scope, ip: getRateLimitIp(req) });
+      if (!found.ok) {
+        if (found.code === "NO_VISIT") return fail(404, "No appointment from today onwards was found for this mobile number. For an older visit, please use the Appointment ID.", found.code);
+        if (found.code === "PHONE_REQUIRED") return fail(400, id ? "For this Appointment ID, please also enter the mobile number used for the booking." : "Please enter the full 10-digit mobile number.", found.code);
+        if (found.code === "NOT_MATCHED" && !mobile) return fail(404, "No appointment was found with this Appointment ID. Please check it and try again.", found.code);
+        return fail(accessErrors[found.code].status, accessErrors[found.code].error, found.code);
+      }
+      const appointments = await Promise.all(found.appointments.map(publicStatus));
+      res.status(200).json({ success: true, foundBy: found.by, data: appointments[0], appointments });
     } catch (error) {
       next(error);
     }

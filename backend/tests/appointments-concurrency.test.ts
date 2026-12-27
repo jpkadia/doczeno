@@ -136,9 +136,9 @@ describe("Appointments Concurrency & Privacy Status Tracking", () => {
 
     expect(okRes.status).toBe(200);
     expect(okRes.body.data.appointmentId).toBe(apptId);
-    expect(okRes.body.data.patientName).toBe("P••• P•••");
-    expect(okRes.body.data.notes).toBeUndefined();
-    expect(okRes.body.data.patientAge).toBeUndefined();
+    expect(okRes.body.data.patientName).toBe("Private Patient");
+    expect(okRes.body.data.notes).toBe("Skin rash");
+    expect(okRes.body.data.patientAge).toBe(35);
     expect(okRes.body.data.patientPhone).toBeUndefined();
     expect(okRes.body.data.patientEmail).toBeUndefined();
 

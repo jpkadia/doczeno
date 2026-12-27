@@ -31,10 +31,11 @@ Reviewed 26 December 2026. Scope covers the patient widget, booking handoff, pub
 ## Appointment IDs and patient access
 
 - New IDs look like `DZ-7K4M-9QXT`: eight characters from a cryptographic random source, with a unique database index and a retry. They contain no date, count, phone or name. Older sequential IDs stay valid.
-- An ID alone opens nothing. The [access service](src/services/appointment-access.service.ts) serves both the website status form and the chatbot. Viewing needs the last four digits of the booking mobile number, cancelling or rescheduling needs the full number, also in the chat that made the booking. That chat may still show its own ID and status.
+- On the website status form, the ID or the full mobile number is enough to read a status. A search by number shows visits from today on. Both searches show the full name, age, reason, ID and doctor. Anyone who knows the number can therefore read these and, with the ID shown, cancel the visit. The owner chose this for convenience; an OTP would close it. Such searches are limited to 30 per address in 15 minutes. Older, guessable IDs still need the number.
+- In the chatbot an ID alone opens nothing. Both use the same [access service](src/services/appointment-access.service.ts). Viewing in the chatbot needs the last four digits of the booking mobile number, cancelling or rescheduling needs the full number, also in the chat that made the booking. That chat may still show its own ID and status.
 - A cancellation needs a clear yes to the cancel question. A new booking request never counts as one. During a reschedule the summary names the visit that will be replaced. If the patient changes, the first visit stays. If the old visit cannot be released, the reply still gives the new ID and offers a retry.
 - Five wrong attempts lock that appointment, and twenty lock that address, for 15 minutes. The counters live in MongoDB with hashed keys. A wrong ID and a wrong number give the same answer.
-- The public view shows a masked name and no age, reason or notes.
+- In the chatbot the public view shows a masked name and no age, reason or notes.
 - Public chat is limited per session and per address, because a visitor can invent session IDs.
 
 ## Use of the model
@@ -45,7 +46,7 @@ Reviewed 26 December 2026. Scope covers the patient widget, booking handoff, pub
 ## Current verification
 
 - `npm run test:conversations`: 75 patient conversations with 442 messages, and ten more. On 27 December 2026 all of them passed on the development computer. One day earlier 22 of the 75 failed; see "Repaired defects".
-- `npm run test:integration`: 128 tests in 16 files. 123 are older; five check the test suite itself. They use the real Express routes and an isolated MongoDB. The clock is set to 08:30 India time so that same-day slots are open whenever the suite runs.
+- `npm run test:integration`: 130 tests in 16 files. Five check the test suite itself. They use the real Express routes and an isolated MongoDB. The clock is set to 08:30 India time so that same-day slots are open whenever the suite runs.
 - [Safety tests](tests/chatbot-safety.test.ts) cover the defects found in the second review: wrong cancellation, reschedule for another person, double booking, failed release of the old visit, several complaints, unlisted procedures, automatic content, doctor gender, full days and unsigned desk bookings. 33 of the first 37 failed on the code before the fix.
 - `npm run test:unit`: 9, 38 and 7 checks (54), including about 125 patient phrases and a list of common Indian names that must never reach the model.
 - Browser check of a production build against a separate test database: chat booking, side question, status form, cancellation, ended slot, desktop and mobile width, light and dark mode.

@@ -123,6 +123,55 @@ describe("Appointment privacy", () => {
     expect((await post("/appointments/check-status", { appointmentId: "151120261", slug })).body.code).toBe("PHONE_REQUIRED");
   });
 
+  it("shows a status in the website form with only the ID or only the full mobile number", async () => {
+    await createOnlyDoctorFixture({ slug });
+    await createOnlyDoctorFixture({ slug: "second-clinic" });
+    const id = await book();
+    const check = (body: object, from?: string) => post("/appointments/check-status", { slug, ...body }, from);
+
+    const byId = await check({ appointmentId: id.toLowerCase() });
+    expect(byId.body).toMatchObject({ success: true, foundBy: "ID", data: { appointmentId: id, status: "PENDING", patientName: "Rahul Mehta", patientAge: 34, notes: "rash" } });
+    for (const typed of [phone, "+91 98765 43210", "09876543210"]) {
+      const byPhone = await check({ phone: typed });
+      expect(byPhone.status, typed).toBe(200);
+      expect(byPhone.body).toMatchObject({ foundBy: "PHONE", data: { patientName: "Rahul Mehta", patientAge: 34, notes: "rash", appointmentId: id } });
+      expect(byPhone.body.appointments).toHaveLength(1);
+      expect(JSON.stringify(byPhone.body)).not.toContain(phone);
+    }
+    await Appointment.updateOne({ appointmentId: id }, { $set: { patientPhone: "+91 98765-43210" } });
+    expect((await check({ phone })).status).toBe(200);
+
+    expect((await check({ phone: "3210" })).body.code).toBe("PHONE_REQUIRED");
+    expect((await check({ phone: "9876543211" })).body.code).toBe("NO_VISIT");
+    expect((await check({ appointmentId: "DZ-2222-2222" })).body.code).toBe("NOT_MATCHED");
+    expect((await check({ appointmentId: id, phone: "9876500000" })).body.code).toBe("NOT_MATCHED");
+    expect((await check({})).status).toBe(400);
+    expect((await check({ phone: { $gt: "" } })).status).toBe(400);
+    expect((await check({ phone, slug: "second-clinic" })).status).toBe(404);
+    expect((await check({ appointmentId: id, slug: "second-clinic" })).status).toBe(404);
+    expect((await post("/appointments/cancel", { appointmentId: id, slug })).body.code).toBe("PHONE_REQUIRED");
+    expect((await post("/appointments/cancel", { phone, slug })).status).toBe(400);
+
+    await Appointment.updateOne({ appointmentId: id }, { $set: { appointmentDate: new Date("2020-01-01") } });
+    expect((await check({ phone })).body.code).toBe("NO_VISIT");
+    expect((await check({ appointmentId: id })).status).toBe(200);
+  });
+
+  it("lists every visit of a shared number and limits searches by number, also successful ones", async () => {
+    await createOnlyDoctorFixture({ slug });
+    await book();
+    await book("wife", booking.replace("Rahul", "Sita"));
+    const statuses: number[] = [];
+    for (let i = 0; i < 31; i++) {
+      if (i === 29) vi.setSystemTime(Date.now() + 61000); // Past the per-minute limit, still inside the 15 minutes.
+      const res = await post("/appointments/check-status", { phone, slug }, "10.7.0.1");
+      if (!i) expect(res.body.appointments).toHaveLength(2);
+      statuses.push(res.status);
+    }
+    expect(statuses.slice(0, 30).every(s => s === 200)).toBe(true);
+    expect(statuses[30]).toBe(429);
+  });
+
   it("limits an address that invents a new session for every message", async () => {
     await createOnlyDoctorFixture({ slug });
     const codes: number[] = [];
