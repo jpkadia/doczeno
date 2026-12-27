@@ -146,7 +146,7 @@ export function flipMeridiem(slot: string) {
 }
 
 // --- Mobile number --------------------------------------------------------------
-export const mobilePattern = /(?<![\d+])(?:(?:\+?91|0)[ -]?)?([6-9]\d{4}[ -]?\d{5}|[6-9]\d{3}[ -]\d{3}[ -]\d{3}|[6-9]\d{2}[ -]\d{3}[ -]\d{4}|[6-9]\d(?:[ -]\d\d){4})(?!\d)/g;
+export const mobilePattern = /(?<![\d+])(?:(?:\+?91|0)[ -]?)?([6-9]\d{4}[ -]?\d{5}|[6-9]\d{3}[ -]\d{3}[ -]\d{3}|[6-9]\d{2}[ -]\d{3}[ -]\d{4}|[6-9]\d(?:[ -]\d\d){4}|[6-9]\d[ -]\d{4}[ -]\d{4})(?!\d)/g;
 export function mobileNumbers(text: string): string[] {
   return [...new Set([...normalizeBookingText(text).matchAll(mobilePattern)].map(m => m[1]!.replace(/\D/g, "")))];
 }

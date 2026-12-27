@@ -71,6 +71,8 @@ export type VisitRequest = {
   childOnly?: boolean;
   /** Departments for a body part that was named without a known problem ("pet me ajeeb sa"). */
   areas?: string[];
+  /** A second kind of doctor asked for next to the reason ("heart checkup aur haddi ka doctor"). */
+  otherDoctor?: VisitCondition;
   /** The patient named only things they do NOT have, or a doctor type that cannot match the complaint. */
   unclear?: boolean;
   emergency?: boolean;
@@ -140,7 +142,7 @@ body([VASC, GS], "vein|veins|artery|arteries");
 body([GS, GASTRO], "anus|anal|rectum|guda");
 body([GP, RHEUM], "body|badan|sharir|shareer|बदन|शरीर|શરીર");
 
-symptom("pain|pains|paining|painful|hurt|hurts|hurting|ache|aches|aching|dard|dardh|dukh|dukhe|dukhta|dukhti|dukhte|dukhra|dukhvo|dukhavo|dukhava|dukhaavo|dukhai|problem|problems|issue|issues|trouble|taklif|takleef|taqleef|takalif|dikkat|pareshani|pareshan|samasya|infection|infected|swelling|swollen|sujan|soojan|sojo|sojan|jalan|burning|irritation|balatra|bartra|balvu|redness|laal|stiff|stiffness|jakdan|akdan|numb|numbness|sunn|discharge|disease|disorder|bimari|beemari|rog|kharab|cramp|cramps|spasm|tightness|heaviness|bhari|bharipan|bhaari|watering|blocked|test|treatment|ilaj|ilaaj|therapy|specialist checkup|दर्द|दुख|दुखता|दुखती|दुखते|दुखना|तकलीफ|समस्या|दिक्कत|परेशानी|सूजन|जलन|इन्फेक्शन|संक्रमण|खराब|बीमारी|रोग|इलाज|भारी|દુખાવો|દુખાવા|દુખે|દુખવું|દર્દ|તકલીફ|સમસ્યા|સોજો|બળતરા|ઇન્ફેક્શન|ખરાબ|બીમારી|રોગ|સારવાર");
+symptom("pain|pains|paining|painful|hurt|hurts|hurting|ache|aches|aching|dard|dardh|dukh|dukhe|dukhta|dukhti|dukhte|dukhra|dukhvo|dukhavo|dukhava|dukhaavo|dukhai|problem|problems|issue|issues|trouble|taklif|takleef|taqleef|takalif|dikkat|pareshani|pareshan|samasya|infection|infected|swelling|swollen|sujan|soojan|sojo|sojan|jalan|burning|irritation|balatra|bartra|balvu|redness|laal|stiff|stiffness|jakdan|akdan|numb|numbness|sunn|discharge|disease|disorder|bimari|beemari|rog|kharab|cramp|cramps|spasm|tightness|heaviness|bhari|bharipan|bhari pan|bhaari|nas khichna|nas khichti|nas khichta|nas khichav|nas khich rahi|watering|blocked|test|treatment|ilaj|ilaaj|therapy|specialist checkup|दर्द|दुख|दुखता|दुखती|दुखते|दुखना|तकलीफ|समस्या|दिक्कत|परेशानी|सूजन|जलन|इन्फेक्शन|संक्रमण|खराब|बीमारी|रोग|इलाज|भारी|દુખાવો|દુખાવા|દુખે|દુખવું|દર્દ|તકલીફ|સમસ્યા|સોજો|બળતરા|ઇન્ફેક્શન|ખરાબ|બીમારી|રોગ|સારવાર");
 symptom("itching|itchy|itch|khujli|khujali|kharjwa|khanjval|khanjvad|kharaj|खुजली|खाज|ખંજવાળ|ખંજવાળે", [DERM, GP]);
 symptom("weakness|weak|kamjori|kamzori|kamjor|ashakti|कमजोरी|કમજોરી|નબળાઈ|અશક્તિ", [GP]);
 symptom("injury|injured|chot|chott|wound|ghav|ghaav|zakhm|jakham|cut|moch|sprain|vagyu|चोट|घाव|मोच|ઈજા|ઘા|મચકોડ", [ORTHO, EMER, GS, GP]);
@@ -383,7 +385,9 @@ export function emergencyKind(input: string): "SELF_HARM" | "URGENT" | null {
 
 // --- Matching ----------------------------------------------------------------
 const glue = new Set(foldAll(
-  "me ma ka ki ke ko na ni nu ne hai he h hain che chhe ho raha rahi rahe raho rahyu rahta rahti hota hoti hua hui hu bahut bohot bahot khub khoob boh thoda thodi thodu thodo halka halki tez tej tejj jyada zyada severe mild constant chronic little slight lot of in on at my the a an is has having have been from since se bhi side left right lower upper both mere mera meri mujhe muje mane mara mari maru roz roj daily kabhi always continuous continuously very too bit around near some am are his her wali wala wale andar bahar par pe upar niche kar karta karti karata lag lagta lagti jaisa जैसे में मे का की के को है हैं हो रहा रही रहे बहुत तेज हल्का थोडा मेरे मेरा मेरी मुझे से भी पर છે ખૂબ બહુ મને મારા મારી મારું થાય થયો થઈ રહ્યો રહી થોડો પર ઉપર નીચે"));
+  "me ma ka ki ke ko na ni nu ne hai he h hain che chhe ho raha rahi rahe raho rahyu rahta rahti hota hoti hua hui hu bahut bohot bahot khub khoob boh thoda thodi thodu thodo halka halki tez tej tejj jyada zyada severe mild constant chronic little slight lot of in on at my the a an is has having have been from since se bhi side left right lower upper both mere mera meri mujhe muje mane mara mari maru roz roj daily kabhi always continuous continuously very too bit around near paas some am are his her wali wala wale andar bahar par pe upar niche kar karta karti karata lag lagta lagti jaisa जैसे में मे का की के को है हैं हो रहा रही रहे बहुत तेज हल्का थोडा मेरे मेरा मेरी मुझे से भी पर છે ખૂબ બહુ મને મારા મારી મારું થાય થયો થઈ રહ્યો રહી થોડો પર ઉપર નીચે"));
+const vagueSymptoms = new Set(foldAll("problem problems issue issues trouble taklif takleef taqleef takalif dikkat pareshani pareshan samasya तकलीफ समस्या दिक्कत परेशानी તકલીફ સમસ્યા"));
+const doctorWords = new Set(foldAll("doctor doctors specialist डॉक्टर ડૉક્ટર ડોક્ટર"));
 const joiners = new Set(foldAll("and aur ane or ya & और અને તથા plus"));
 const before = new Set(foldAll("no not without never bina dont"));
 const between = new Set(foldAll("have any a an the having"));
@@ -440,6 +444,12 @@ function parseRequest(input: string): VisitRequest {
     }
     return undefined;
   };
+  // "dikkat hai, pet me dard": the body part belongs to the exact symptom after it, not to the word "problem".
+  const areaAhead = ({ from, to }: Item) => {
+    const area = step(to, 1);
+    return area && from === to && vagueSymptoms.has(tokens[from]!)
+      && items.some(i => i.entry.kind === "symptom" && i.from > area.to && !vagueSymptoms.has(tokens[i.from]!) && step(i.from, -1) === area) ? undefined : area;
+  };
   for (const item of items) {
     const { entry, from, to } = item;
     if (entry.kind === "condition") {
@@ -451,7 +461,7 @@ function parseRequest(input: string): VisitRequest {
         found.push({ from: area.from, to, condition: { text: phrase(area.from, to), departments: (area.entry as { departments: string[] }).departments } });
       } else found.push({ from, to, general: true });
     } else if (entry.kind === "symptom") {
-      const area = step(from, -1) ?? step(to, 1);
+      const area = step(from, -1) ?? areaAhead(item);
       if (!area) {
         if (entry.departments) found.push({ from, to, condition: { text: phrase(from, to), departments: entry.departments } });
         continue;
@@ -539,7 +549,11 @@ function parseRequest(input: string): VisitRequest {
   const reason = buildReason(conditions, general, child);
   // "book a cardiologist for fever": the patient must settle the conflict.
   if (named.length && conditions.length && !named.some(d => conditions.some(c => rank(d, c) !== null))) return { department, specialist, unclear: true };
-  return { department: named[0], specialist, reason };
+  const besides = items.find(i => i.entry.kind === "body" && !used.has(i)
+    && (doctorWords.has(tokens[i.to + 1]!) || (glue.has(tokens[i.to + 1]!) && doctorWords.has(tokens[i.to + 2]!))));
+  const otherDoctor = besides && tokens.some(token => joiners.has(token))
+    ? { text: phrase(besides.from, besides.to), departments: (besides.entry as { departments: string[] }).departments } : undefined;
+  return { department: named[0], specialist, reason, otherDoctor };
 }
 
 function buildReason(conditions: VisitCondition[], general: string[] = [], child = false): VisitReason {

@@ -44,7 +44,7 @@ Reviewed 26 December 2026. Scope covers the patient widget, booking handoff, pub
 
 ## Current verification
 
-- `npm run test:conversations`: 75 patient conversations with 442 messages, and three more. On 26 December 2026, 53 of the 75 passed and 22 failed. The failures are defects in the bot, listed under "Open defects". They are left red on purpose.
+- `npm run test:conversations`: 75 patient conversations with 442 messages, and ten more. On 27 December 2026 all of them passed on the development computer. One day earlier 22 of the 75 failed; see "Repaired defects".
 - `npm run test:integration`: 128 tests in 16 files. 123 are older; five check the test suite itself. They use the real Express routes and an isolated MongoDB. The clock is set to 08:30 India time so that same-day slots are open whenever the suite runs.
 - [Safety tests](tests/chatbot-safety.test.ts) cover the defects found in the second review: wrong cancellation, reschedule for another person, double booking, failed release of the old visit, several complaints, unlisted procedures, automatic content, doctor gender, full days and unsigned desk bookings. 33 of the first 37 failed on the code before the fix.
 - `npm run test:unit`: 9, 38 and 7 checks (54), including about 125 patient phrases and a list of common Indian names that must never reach the model.
@@ -56,14 +56,16 @@ Reviewed 26 December 2026. Scope covers the patient widget, booking handoff, pub
 
 - The conversations are in [everyday.ts](tests/conversations/everyday.ts), [difficult.ts](tests/conversations/difficult.ts) and [extra.ts](tests/conversations/extra.ts). The expected results are written by hand from what the clinic should end up with. They are not recorded from the bot. When a test fails, fix the bot. Change an expectation only when it is wrong itself, and say why.
 - After every message the [runner](tests/helpers/conversation.ts) compares name, age, mobile, reason, date, time, doctor, department, the visit being moved, every appointment row (hospital or not, doctor, token, status) and the seats taken. It also checks the appointment ID, the review key, what the bot is waiting for, that only missing details are asked, the language, and that no other clinic is named.
-- A wrong detail is reported once and the chat continues from what was saved. If a visit itself is wrong or missing, the later messages of that chat are not checked. Today that is 8 of the 442 messages. X02 and X03 cover those endings.
-- Twelve faults were introduced one at a time, in memory only, such as cancelling without the number, keeping the old visit after a reschedule or not releasing a seat. The conversations caught 11. The twelfth, cancelling with four digits, was caught by the older access tests. X01 was added for one of the 11 that was missed at first.
+- A wrong detail is reported once and the chat continues from what was saved. If a visit itself is wrong or missing, the later messages of that chat are not checked. Today every one of the 442 messages is checked.
+- Twelve faults were introduced one at a time, in memory only, such as cancelling without the number, keeping the old visit after a reschedule or not releasing a seat. The conversations caught 11. The twelfth, cancelling with four digits, was caught by the older access tests. X01 was added for one of the 11 that was missed at first. The check was repeated after the repairs with the same result.
 - [offline.ts](tests/helpers/offline.ts) removes live keys, ignores `.env` and blocks every connection that leaves the computer. A blocked attempt fails the test file. [test-suite.test.ts](tests/test-suite.test.ts) proves this for Gemini, email, storage, DNS and a remote MongoDB, and fails if a test is skipped or a test file would never run.
-- [CI](../.github/workflows/ci.yml) runs both type checks, the unit tests, the integration tests and the conversations as separate steps on every push and pull request to `main`. This version of the workflow has not run on GitHub yet. The frontend has a type check only and no tests.
+- [CI](../.github/workflows/ci.yml) runs both type checks, the unit tests, the integration tests and the conversations as separate steps on every push and pull request to `main`. The first run on GitHub passed every step except the conversations, which failed on the defects repaired since. The frontend has a type check only and no tests.
 
-### Open defects
+### Repaired defects
 
-| Conversations | What happens |
+Found by the conversations on 26 December 2026 and repaired in the bot on 27 December. No expected result was changed for this. X04 to X10 repeat several of them in other words. These are the known defects only; other wording can still be misunderstood.
+
+| Conversations | What happened before |
 | --- | --- |
 | E23 | "reschedule my appointment" in the middle of a first booking: the next date is not accepted and the bot keeps asking for a mobile number. Caused by the change that made a reschedule ask for the number first. |
 | D02, D20 | After a second booking was stopped, "haan cancel kar do" is refused as an outside topic. |

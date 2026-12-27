@@ -42,7 +42,7 @@ import {
   sanitizeToPlainText,
   isDateOrDayQuery,
   getRealDateAndDayReply,
-  detectLanguage,
+  detectLanguage as detectAnyLanguage,
 } from "./admin-assistant.service";
 import {
   formatBookingSummaryReply,
@@ -407,6 +407,12 @@ export function getInstantConversationalReply(
   return null;
 }
 
+/** Hindi words in English letters that patients use and the shared detector does not know. */
+function detectLanguage(text: string): ChatbotLanguage {
+  const lang = detectAnyLanguage(text);
+  return lang === "ENGLISH" && /\b(?:aur|dono|donon|ajeeb|ajib|gudgudi|rehne do|rehne de|rahne do)\b/i.test(text) ? "HINGLISH" : lang;
+}
+
 function localized(lang: ChatbotLanguage, english: string, hindi: string, gujarati: string, gujlish: string, hinglish: string) {
   return { ENGLISH: english, HINDI_SCRIPT: hindi, GUJARATI_SCRIPT: gujarati, GUJLISH: gujlish, HINGLISH: hinglish }[lang];
 }
@@ -414,6 +420,13 @@ function localized(lang: ChatbotLanguage, english: string, hindi: string, gujara
 function unlisted(lang: ChatbotLanguage, entity: string) {
   return localized(lang, "I can't verify this information. Please contact ", "इस जानकारी की पुष्टि के लिए संपर्क करें – ",
     "આ માહિતીની ખાતરી માટે સંપર્ક કરો – ", "Aa mahiti mate sampark karo – ", "Is jankari ke liye sampark karein – ") + entity + ".";
+}
+
+/** The clinic's name with a number to reach it. A solo doctor may publish only WhatsApp. */
+function contactOf(name: string, doctor?: any, org?: any) {
+  const phone = org?.phone || doctor?.phone;
+  const whatsApp = doctor?.whatsApp || org?.whatsApp;
+  return name + (phone ? " (" + phone + ")" : whatsApp ? " (WhatsApp " + whatsApp + ")" : "");
 }
 
 /** Opening hours for one weekday, in plain words. */
@@ -436,7 +449,7 @@ export function buildDoctorInfoReply(params: {
   const name = doc?.doctorName ? "Dr. " + doc.doctorName.replace(/^dr\.?\s+/i, "") : org?.name || entityName;
   const phone = doc ? doc.phone || org?.phone : org?.phone;
   const wa = doc ? doc.whatsApp || org?.whatsApp : org?.whatsApp;
-  const unknown = unlisted(lang, name + (phone ? " (" + phone + ")" : ""));
+  const unknown = unlisted(lang, name + (phone ? " (" + phone + ")" : wa ? " (WhatsApp " + wa + ")" : ""));
   const facts: string[] = [];
   if (faqPatterns.fees.test(query)) {
     const fees = [];
@@ -1068,14 +1081,21 @@ export class PublicChatbotService {
     // A common single-message format has an unlabeled patient name
     // followed by age and phone. Do not use a symptom or a doctor as a name.
     const firstField = norm.split(/[,;\n]/, 1)[0]!.replace(/^(?:book (?:an? )?appointment|appointment book)(?: for)?\s+/i, "");
-    const possibleName = /[,;\n]/.test(trimmedMessage) && !nameLabel.test(norm) && !!extractPhoneNumber(norm) && !!parsePatientAge(norm)
+    const listsDetails = /[,;\n]/.test(trimmedMessage) && !nameLabel.test(norm) && !!extractPhoneNumber(norm) && !!parsePatientAge(norm);
+    const possibleName = listsDetails
       && /^[\p{L}\p{M}.'’-]+(?:\s+[\p{L}\p{M}.'’-]+){0,3}$/u.test(firstField) ? extractPatientName(firstField) : null;
-    const intakeText = possibleName ? "name " + possibleName + trimmedMessage.slice(trimmedMessage.search(/[,;\n]/)) : trimmedMessage;
+    // "khujli hai, 98..., Aman Verma, 29": the only part that is a full name.
+    const parts = trimmedMessage.split(/[,;\n]/).map(part => part.trim());
+    const fullNames = listsDetails && !possibleName ? parts.slice(1).filter(part => /\s/.test(part) && !/^dr\b/i.test(part)
+      && extractPatientName(part, doctorDoc?.doctorName, doctorDoc?.clinicName || orgDoc?.name)?.toLowerCase() === normalizeBookingText(part).trim().toLowerCase()) : [];
+    const laterName = fullNames.length === 1 ? fullNames[0] : undefined;
+    let intakeText = possibleName ? "name " + possibleName + trimmedMessage.slice(trimmedMessage.search(/[,;\n]/))
+      : laterName ? "name " + laterName + ", " + parts.filter(part => part !== laterName).join(", ") : trimmedMessage;
     const request = visitRequest(intakeText);
     // "Cardiologist chahiye" asks for an appointment, not for a list.
     wantsBooking ||= !!request.specialist && !confirming && !isQuestion(trimmedMessage)
       && /\b(?:chahiye|chaiye|need|want|joiye|joie|milna|milvu|dikhana|consult|see an?)\b|चाहिए|જોઈએ/i.test(norm);
-    const urgent = request.emergency ? request : possibleName ? visitRequest(trimmedMessage) : request;
+    const urgent = request.emergency ? request : possibleName || laterName ? visitRequest(trimmedMessage) : request;
     if (urgent.emergency) {
       conversation.appointmentDraft = null;
       return reply(emergencyReply(lang, urgent.selfHarm));
@@ -1094,7 +1114,7 @@ export class PublicChatbotService {
     // With a summary on screen both words are about that summary, not about an older appointment.
     const change = !typedId && ((active && isCancellation(trimmedMessage)) || (awaiting && changeIntent(trimmedMessage) === "RESCHEDULE")) ? null
       : changeIntent(trimmedMessage)
-        ?? (!active && !pending && /cancel|radd|रद्द|રદ/i.test(norm) && isCancellation(trimmedMessage) ? "CANCEL" : null);
+        ?? (!active && !pending && /cancel|radd|रद्द|રદ/i.test(norm) && (isCancellation(trimmedMessage) || isCancelConsent(trimmedMessage)) ? "CANCEL" : null);
     /** Repeats the receipt of this chat, with the current status: the visit may have been cancelled since. */
     const receiptNow = async (receipt: { appointmentId: string; tokenNumber?: number }) => {
       const row = await Appointment.findOne({
@@ -1102,8 +1122,13 @@ export class PublicChatbotService {
         appointmentId: { $in: appointmentIdVariants(receipt.appointmentId) },
       }).select("status").lean().catch(() => null);
       const cancelled = row?.status === "CANCELLED";
-      return { sessionId, ...receipt, isAppointmentBooked: !cancelled, response: receiptText(receipt) + (cancelled ? "\n" + t("This appointment is cancelled.",
-        "यह अपॉइंटमेंट रद्द हो चुकी है।", "આ એપોઇન્ટમેન્ટ રદ થઈ ગઈ છે.", "Aa appointment cancel thai gai chhe.", "Yeh appointment cancel (cancelled) ho chuki hai.") : "") };
+      const text = receiptText(receipt) + (cancelled ? "\n" + t("This appointment is cancelled.",
+        "यह अपॉइंटमेंट रद्द हो चुकी है।", "આ એપોઇન્ટમેન્ટ રદ થઈ ગઈ છે.", "Aa appointment cancel thai gai chhe.", "Yeh appointment cancel (cancelled) ho chuki hai.") : "");
+      // Saved without a version check: two quick "yes" messages must both get the receipt. The ID stays marked only on the message that issued it.
+      await ChatbotConversation.updateOne({ _id: conversation._id }, { $push: { messages: { $each: [
+        { role: "user", content: trimmedMessage, timestamp: new Date() }, { role: "assistant", content: text, timestamp: new Date() },
+      ] } }, $inc: { __v: 1 } }).catch(() => console.warn("Chatbot receipt persistence deferred"));
+      return { sessionId, ...receipt, isAppointmentBooked: !cancelled, response: text };
     };
     if (legacyId && (confirmation || asksId) && !wantsBooking && !typedId && !pending) return receiptNow({ appointmentId: legacyId });
     if (oldReceipt?.appointmentId && !pending && !change && ((previous?.step === "BOOKED" && confirmation && !wantsBooking)
@@ -1120,13 +1145,25 @@ export class PublicChatbotService {
     const agreed = !!pending && (pending.step === "CONFIRM" && pending.action === "CANCEL" ? isCancelConsent(trimmedMessage) : isPlainYes(trimmedMessage));
     // "status DZ-..." asks for the status, also while a cancellation is waiting for the number.
     const asksStatus = !active && !wantsBooking && /\b(?:status|stetus|stutas|track)\b|स्टेटस|સ્ટેટસ/i.test(norm);
-    const action = change ?? (asksStatus ? "STATUS" : pending && !wantsBooking && (typedId || givenPhone || agreed) ? pending.action : requested);
+    // "haan book karo" while the number for a reschedule is awaited: a new booking would leave two visits.
+    const keepsMoving = !active && pending?.action === "RESCHEDULE" && pending.step !== "CONFIRM" && confirmation;
+    const action = change ?? (asksStatus ? "STATUS" : keepsMoving ? pending.action : pending && !wantsBooking && (typedId || givenPhone || agreed) ? pending.action : requested);
     let rescheduleNote = "";
+    // Only a mobile number, and nothing we asked for: it does not say what the patient wants.
+    if (!active && !pending && !action && extractPhoneNumber(norm) && !norm.replace(mobilePattern, "").replace(/[\s.,+-]/g, "")) {
+      if (isChatbotBookingDisabled) return reply(getChatbotBookingOffReply(trimmedMessage, isFormBookingEnabled));
+      return reply(t("What would you like to do with this number? To book, write 'book appointment'. For an existing appointment, write 'status', 'reschedule' or 'cancel'.",
+        "इस नंबर से आप क्या करना चाहते हैं? बुक करने के लिए 'appointment book करनी है' लिखें। पहले से बुक अपॉइंटमेंट के लिए 'status', 'reschedule' या 'cancel' लिखें।",
+        "આ નંબરથી તમે શું કરવા માંગો છો? બુક કરવા 'appointment book કરવી છે' લખો. પહેલેથી બુક એપોઇન્ટમેન્ટ માટે 'status', 'reschedule' અથવા 'cancel' લખો.",
+        "Aa number thi tame shu karva mango chho? Book karva 'appointment book karvi chhe' lakho. Pahelethi book appointment mate 'status', 'reschedule' ke 'cancel' lakho.",
+        "Is number se aap kya karna chahte hain? Book karne ke liye 'appointment book karni hai' likhein. Pehle se book appointment ke liye 'status', 'reschedule' ya 'cancel' likhein."));
+    }
     if (pending && !action && isCancellation(trimmedMessage)) {
       return answer(t("Okay, nothing was changed.", "ठीक है, कुछ नहीं बदला गया।", "સારું, કંઈ બદલાયું નથી.", "Saru, kai badlayu nathi.", "Theek hai, kuch nahi badla gaya."));
     }
     // "Reschedule" -> number asked -> "kal subah": the new time can only be used after the number.
-    if (pending?.action === "RESCHEDULE" && pending.step !== "CONFIRM" && !action && !wantsBooking && !isQuestion(trimmedMessage)
+    // With a booking in progress the date and time belong to that booking.
+    if (!active && pending?.action === "RESCHEDULE" && pending.step !== "CONFIRM" && !action && !wantsBooking && !isQuestion(trimmedMessage)
         && (parseNaturalDate(norm) || parseTimeSlot(norm))) {
       conversation.pendingAccess = pending;
       return reply(needFullNumber + " " + t("After that, send the new date and time.", "उसके बाद नई तारीख और समय भेजें।", "પછી નવી તારીખ અને સમય મોકલો.", "Pachhi navi tarikh ane samay moklo.", "Uske baad nayi date aur time bhejein."));
@@ -1278,6 +1315,8 @@ export class PublicChatbotService {
     // Re-read the live roster once per hospital turn. Never select a doctor
     // from a cached profile, a different tenant or a previous conversation.
     const directory: any[] = hospital ? await connectedDoctors(orgId!, confirming ? draft.doctorId : undefined) : [doctorDoc];
+    // A connected doctor's name in that list is the doctor, not the patient.
+    if (laterName && directory.some(d => words(d.doctorName?.replace(/^dr\.?\s+/i, "")) === words(laterName))) intakeText = trimmedMessage;
     const reference = doctorReference(intakeText, directory);
     const named = reference.matches.length === 1 ? reference.matches[0] : undefined;
     if (isPublicOffTopic(trimmedMessage) && !named && !hasContactDetails && !nameLabel.test(norm)) return answer(formatPublicOutOfScopeReply(lang, entityName));
@@ -1322,7 +1361,9 @@ export class PublicChatbotService {
 
     // --- Questions about the clinic. They never change a booking in progress. ---
     const serviceQuery = /\b(services?|procedures?|treatments?|facilit(?:y|ies)|kya ilaj)\b|सेवाएं|सेवाएँ|સેવાઓ/i.test(norm) && !facility;
-    const rosterQuery = /\b(doctors|list doctors?|doctor names?|doctor (?:ka|ke|nu) naam|available doctors?|doctor (?:kon|kaun) (?:hai|che|chhe)|doctor list|(?:which|kaun ?sa|kaunse|konsa|konse|kaun se|kon kon se|kaya) doctors?|who are the doctors|specialists|specialties|departments|who is available|doctors? available)\b|डॉक्टरों|कौन से डॉक्टर|ડૉક્ટરો|ડોક્ટરો/i.test(norm);
+    const rosterQuery = /\b(doctors|list doctors?|doctor names?|doctor (?:ka|ke|nu) naam|available doctors?|doctor (?:kon|kaun) (?:hai|che|chhe)|doctor list|(?:which|kaun ?sa|kaunse|konsa|konse|kaun se|kon kon se|kaya) doctors?|who are the doctors|specialists|specialties|departments|who is available|doctors? available)\b|डॉक्टरों|कौन से डॉक्टर|ડૉક્ટરો|ડોક્ટરો/i.test(norm)
+      // "who treats knee pain?" asks for names, not for an appointment.
+      || (hospital && !!request.reason && /\bwho (?:all )?(?:can |will )?(?:treats?|sees?|handles?|checks?)\b|\b(?:kaun|kon)\b.{0,20}\b(?:dekh(?:ta|te|ti)|ilaj kar(?:ta|te|ti))\b/i.test(norm));
     const givesValue = active && !asked && (saysDate || saysTime || nameLabel.test(norm));
     const strongTopic = topics.some(topic => ["fees", "address", "contact", "email"].includes(topic));
     // "mere naakhun tedhe ug rahe hain" describes a problem; "heart" alone asks who sees it.
@@ -1334,7 +1375,7 @@ export class PublicChatbotService {
     if (reference.named && !named) {
       return answer(reference.matches.length ? choose(reference.matches)
         : t("I could not find that doctor here.", "यह डॉक्टर यहाँ नहीं मिले।", "આ ડૉક્ટર અહીં મળ્યા નથી.", "Aa doctor ahi malya nathi.", "Yeh doctor yahan nahi mile.")
-          + (hospital && directory.length ? "\n" + choose(directory) : "\n" + unlisted(lang, entityName)));
+          + (hospital && directory.length ? "\n" + choose(directory) : "\n" + unlisted(lang, contactOf(entityName, doctorDoc, orgDoc))));
     }
 
     const perProblem = (each: Awaited<ReturnType<typeof eligibleDoctors>>["each"]) => each.map(e => e.condition.text + " – " + (e.doctors.length ? e.doctors.map(d => list([d])).join(", ")
@@ -1348,7 +1389,7 @@ export class PublicChatbotService {
 
     let selected = named || doctorDoc || current;
     if (infoQuery) {
-      if (request.unclear && !serviceQuery) return answer(unlisted(lang, entityName));
+      if (request.unclear && !serviceQuery) return answer(unlisted(lang, contactOf(entityName, doctorDoc, orgDoc)));
       let filtered = request.department && !request.childOnly && (request.specialist || !topics.length || hospital)
         ? directory.filter(d => servesDepartment(d.specialization, request.department!)) : directory;
       const exact = filtered.filter(d => departmentOf(d.specialization) === request.department);
@@ -1358,14 +1399,14 @@ export class PublicChatbotService {
         if (!able.length) return answer(await whoSees(request.reason));
         filtered = able;
       }
-      if (named && !filtered.includes(named)) return answer(unlisted(lang, entityName));
+      if (named && !filtered.includes(named)) return answer(unlisted(lang, contactOf(entityName, doctorDoc, orgDoc)));
       const aboutHospital = orgDoc && !named && /\b(hospital|institution)\b/i.test(norm) && !request.department;
       if (aboutHospital) selected = undefined;
       const wantsLady = topics.includes("gender") && !/\b(?:male|gents|man)\b/i.test(norm);
       if (hospital && !named && topics.includes("gender")) {
         const team = request.reason || (request.department && !request.childOnly) ? filtered : directory;
         const match = team.filter(d => d.gender === (wantsLady ? "FEMALE" : "MALE"));
-        if (match.length || !team.length) return answer(match.length ? list(match) : request.department ? noSpecialist(request.department) : unlisted(lang, entityName));
+        if (match.length || !team.length) return answer(match.length ? list(match) : request.department ? noSpecialist(request.department) : unlisted(lang, contactOf(entityName, doctorDoc, orgDoc)));
         return answer((wantsLady
           ? t("No female doctor is listed for this. Available doctors:", "इसके लिए कोई महिला डॉक्टर सूची में नहीं हैं। उपलब्ध डॉक्टर:", "આ માટે કોઈ મહિલા ડૉક્ટર યાદીમાં નથી. ઉપલબ્ધ ડૉક્ટર:", "Aa mate koi mahila doctor list ma nathi. Available doctor:", "Iske liye koi mahila (female) doctor list mein nahi hain. Available doctors:")
           : t("No male doctor is listed for this. Available doctors:", "इसके लिए कोई पुरुष डॉक्टर सूची में नहीं हैं। उपलब्ध डॉक्टर:", "આ માટે કોઈ પુરુષ ડૉક્ટર યાદીમાં નથી. ઉપલબ્ધ ડૉક્ટર:", "Aa mate koi purush doctor list ma nathi. Available doctor:", "Iske liye koi male doctor list mein nahi hain. Available doctors:"))
@@ -1393,7 +1434,7 @@ export class PublicChatbotService {
         if (!filtered.length) {
           if (!hospital) return answer(await this.mismatchReply({ lang, doctor: doctorDoc, orgDoc, department: request.department }));
           return answer(request.department ? formatNoHospitalSpecialistReply({ lang, conditionCategory: request.department,
-            availableSpecialties: [...new Set<string>(directory.map(d => d.specialization).filter(Boolean))], phone: orgDoc?.phone }) : unlisted(lang, entityName));
+            availableSpecialties: [...new Set<string>(directory.map(d => d.specialization).filter(Boolean))], phone: orgDoc?.phone }) : unlisted(lang, contactOf(entityName, doctorDoc, orgDoc)));
         }
         if (!slotsQuery && !serviceQuery && !topics.some(topic => topic !== "profile")) return answer(list(filtered));
         selected = filtered.length === 1 ? filtered[0] : undefined;
@@ -1402,17 +1443,17 @@ export class PublicChatbotService {
         return answer(filtered.map(d => buildDoctorInfoReply({ query: spokenText.replace(/\S*\d\S*/g, "") + " fees", doctorDoc: d, orgDoc: null, entityName }).split("\n").slice(0, 2).join("\n")).join("\n"));
       }
       if (!selected && hospital && (faqPatterns.fees.test(norm) || slotsQuery || (serviceQuery && !aboutHospital))) {
-        if (filtered.length !== 1) return answer(filtered.length ? choose(filtered) : unlisted(lang, entityName));
+        if (filtered.length !== 1) return answer(filtered.length ? choose(filtered) : unlisted(lang, contactOf(entityName, doctorDoc, orgDoc)));
         selected = filtered[0];
       }
       if (serviceQuery) {
-        if (!selected) return answer(unlisted(lang, entityName));
+        if (!selected) return answer(unlisted(lang, contactOf(entityName, doctorDoc, orgDoc)));
         const services = await doctorServices([selected], orgId);
         const titles = services.get(String(selected._id));
         return answer(titles?.length ? [doctorLabel(selected), ...titles].join("\n") : buildDoctorInfoReply({ query: spokenText + " specialization", doctorDoc: selected, orgDoc, entityName }));
       }
       if (slotsQuery && !topics.some(topic => ["fees", "address", "contact", "email"].includes(topic))) {
-        if (!selected) return answer(unlisted(lang, entityName));
+        if (!selected) return answer(unlisted(lang, contactOf(entityName, doctorDoc, orgDoc)));
         if (isChatbotBookingDisabled || selected.isChatbotBookingEnabled === false) return answer(buildDoctorInfoReply({ query: spokenText + " timings", doctorDoc: selected, orgDoc, entityName }));
         return answer(await this.openSlots(lang, selected, orgDoc, parseNaturalDate(norm)?.dateStr));
       }
@@ -1434,10 +1475,17 @@ export class PublicChatbotService {
     }
 
     // --- Booking ---
-    const suppliedDetails = hasContactDetails && !!extractPhoneNumber(norm) && !!parsePatientAge(norm) && (saysDate || saysTime || nameLabel.test(norm) || !!possibleName);
+    const suppliedDetails = hasContactDetails && !!extractPhoneNumber(norm) && !!parsePatientAge(norm) && (saysDate || saysTime || nameLabel.test(norm) || !!possibleName || !!laterName);
     const reasonWord = /\b(?:reason|symptoms?|problem|issue|takleef|taklif|complaint|karan\s*(?::|-|hai\b|che\b|chhe\b)|wajah|check[ -]?up|follow[ -]?up)\b|कारण|दिक्कत|तकलीफ|તકલીફ|કારણ/i.test(trimmedMessage);
     const fieldInput = hasContactDetails || nameLabel.test(norm) || saysDate || saysTime || /\b(?:age|phone|mobile|date|time)\b.*\d/i.test(norm);
-    const bareName = active && !draft.patientName && !request.reason && !request.specialist && !request.unclear && !reference.named && !wantsBooking
+    // On a solo doctor's site nobody chooses a doctor, so the doctor's own name in reply to "full name" is a namesake.
+    const namesake = active && !hospital && !draft.patientName && words(norm) === words(doctorDoc?.doctorName?.replace(/^dr\.?\s+/i, ""));
+    // "Rahul ke liye", then "Rahul Mehta" or "Ramesh Modi": the full name replaces the short one. Lowercase words may be anything.
+    const said = words(norm).split(" "), short = words(draft.patientName);
+    const completesName = active && !!draft.notes && !!short && !short.includes(" ") && said.length > 1
+      && (said[0] === short || (!draft.rescheduleOf && /^\p{Lu}\S*(?:\s+\p{Lu}\S*)+$/u.test(trimmedMessage)))
+      && extractPatientName(norm, selected?.doctorName, selected?.clinicName || orgDoc?.name)?.toLowerCase() === norm.trim().toLowerCase();
+    const bareName = namesake || active && (!draft.patientName || completesName) && !request.reason && !request.specialist && !request.unclear && !reference.named && !wantsBooking
       && !confirmation && !asked && !reasonWord && !!extractPatientName(norm, selected?.doctorName);
     const editedFields = wantsChange && !request.reason ? fieldWords.filter(([, pattern]) => pattern.test(norm)).map(([field]) => field) : [];
     if (awaiting && !rescheduleNote && changeIntent(trimmedMessage) === "RESCHEDULE") editedFields.push("appointmentDate", "timeSlot");
@@ -1491,12 +1539,12 @@ export class PublicChatbotService {
     }
     // A question we cannot answer must not disturb the details already given.
     if (active && asked && !reason && !fieldInput && !wantsBooking && !confirmation && !named && !wantsChange && !request.department && !rescheduleNote) {
-      return answer(unlisted(lang, entityName));
+      return answer(unlisted(lang, contactOf(entityName, doctorDoc, orgDoc)));
     }
 
     if (draft.doctorId && !current) {
       conversation.appointmentDraft = null;
-      return reply(unlisted(lang, entityName));
+      return reply(unlisted(lang, contactOf(entityName, doctorDoc, orgDoc)));
     }
     let partNote = "";
     const ask = (content: string) => {
@@ -1531,7 +1579,7 @@ export class PublicChatbotService {
       for (const field of editedFields) delete draft[field];
       const movedVisit = { patientName: draft.patientName, patientPhone: draft.patientPhone };
       const collect = () => {
-        if (!(describesProblem && longStory && reasonIsNew)) collectDetails(rescheduleNote ? withoutId : intakeText, draft, bareName, reasonIsNew, selected?.doctorName, selected?.clinicName || orgDoc?.name);
+        if (!(describesProblem && longStory && reasonIsNew)) collectDetails(rescheduleNote ? withoutId : intakeText, draft, bareName, reasonIsNew, namesake ? undefined : selected?.doctorName, selected?.clinicName || orgDoc?.name);
       };
       collect();
       if (draft.rescheduleOf && movedVisit.patientName && draft.patientName && !samePatient(movedVisit, draft)) {
@@ -1648,6 +1696,10 @@ export class PublicChatbotService {
       } else assign(selected);
       draft.requestedDepartment = undefined;
       draft.awaitingDoctor = false;
+      const other = request.otherDoctor;
+      if (other && !partNote && !servesDepartment(selected.specialization, other.departments[0]!)) {
+        partNote = await separately(selected, reason.notes, [{ condition: other, unlisted: false }]) + "\n\n";
+      }
     } else {
       if (!selected && draft.requestedDepartment) {
         const candidates = inDepartment(directory);
@@ -1739,7 +1791,7 @@ export class PublicChatbotService {
         if (code === "DUPLICATE_VISIT") return alreadyBooked();
         if (code === "CHATBOT_REVIEW_REQUIRED" || /^(?:DOCTOR|ORGANIZATION)_/.test(code)) {
           draft.notes = undefined;
-          return ask(unlisted(lang, entityName) + "\n" + askReason);
+          return ask(unlisted(lang, contactOf(entityName, doctorDoc, orgDoc)) + "\n" + askReason);
         }
         if (["SLOT_FULL", "INVALID_SLOT", "SLOT_ENDED"].includes(code)) draft.timeSlot = undefined;
         else draft.appointmentDate = undefined;
@@ -1843,7 +1895,7 @@ export class PublicChatbotService {
   }): Promise<string> {
     const { facility, question, lang, scope, entityName, websiteDoc, doctorDoc, orgDoc, conversation } = params;
     const phone = orgDoc?.phone || doctorDoc?.phone;
-    const contact = entityName + (phone ? " (" + phone + ")" : "");
+    const contact = contactOf(entityName, doctorDoc, orgDoc);
     if (facility === "ambulance") {
       return localized(lang, "For an ambulance call 108 or 112.", "एम्बुलेंस के लिए 108 या 112 पर कॉल करें।", "એમ્બ્યુલન્સ માટે 108 અથવા 112 પર કોલ કરો.",
         "Ambulance mate 108 athva 112 par call karo.", "Ambulance ke liye 108 ya 112 par call karein.") + (phone ? "\n" + entityName + " – " + phone : "");
