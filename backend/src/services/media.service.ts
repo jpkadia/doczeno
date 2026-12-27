@@ -329,10 +329,9 @@ export class MediaService {
 
     if (record.publicId) {
       const cleanPublicId = record.publicId;
-      await Doctor.updateMany(
-        { $or: [{ "doctorPhoto.publicId": cleanPublicId }, { "clinicLogo.publicId": cleanPublicId }] },
-        { $unset: { doctorPhoto: 1, clinicLogo: 1 } }
-      );
+      for (const field of ["doctorPhoto", "clinicLogo"]) {
+        await Doctor.updateMany({ [field + ".publicId"]: cleanPublicId }, { $unset: { [field]: 1 } });
+      }
       await Doctor.updateMany(
         { "clinicPhotos.publicId": cleanPublicId },
         { $pull: { clinicPhotos: { publicId: cleanPublicId } } }
@@ -469,25 +468,12 @@ export class MediaService {
     }
 
     // Clean up references in Doctor collection
-    const doctorMatch: any[] = [];
-    if (cleanPublicId) {
-      doctorMatch.push({ "doctorPhoto.publicId": cleanPublicId });
-      doctorMatch.push({ "clinicLogo.publicId": cleanPublicId });
-    }
-    if (cleanUrl) {
-      doctorMatch.push({ "doctorPhoto.url": cleanUrl });
-      doctorMatch.push({ "clinicLogo.url": cleanUrl });
-    }
-    if (doctorMatch.length > 0) {
-      await Doctor.updateMany(
-        { $or: doctorMatch },
-        {
-          $unset: {
-            doctorPhoto: 1,
-            clinicLogo: 1,
-          },
-        }
-      );
+    // Each photo on its own: deleting the logo must not remove the doctor's photo.
+    for (const field of ["doctorPhoto", "clinicLogo"]) {
+      const match: any[] = [];
+      if (cleanPublicId) match.push({ [field + ".publicId"]: cleanPublicId });
+      if (cleanUrl) match.push({ [field + ".url"]: cleanUrl });
+      await Doctor.updateMany({ $or: match }, { $unset: { [field]: 1 } });
     }
 
     if (cleanPublicId) {
@@ -534,6 +520,22 @@ export class MediaService {
     }
 
     return true;
+  }
+
+  /**
+   * Deletes a photo of an abandoned draft. A photo that a doctor or hospital uses is never touched:
+   * the form saves its draft once more while the website is being published, so a draft may hold live photos.
+   */
+  static async deleteDraftAsset(publicId: string): Promise<boolean> {
+    const id = publicId.trim();
+    if (!id) return false;
+    const [attached, doctor, organization] = await Promise.all([
+      Media.exists({ publicId: id, isAttached: true }),
+      Doctor.exists({ $or: ["doctorPhoto", "clinicLogo", "clinicPhotos"].map(field => ({ [field + ".publicId"]: id })) }),
+      Organization.exists({ $or: ["logo", "buildingPhoto", "galleryPhotos"].map(field => ({ [field + ".publicId"]: id })) }),
+    ]);
+    if (attached || doctor || organization) return false;
+    return this.deleteAssetByPublicId(id);
   }
 
   /**

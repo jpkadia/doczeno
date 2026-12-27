@@ -493,7 +493,7 @@ onboardingRouter.delete(
         if (draft.formData) {
           const publicIds = extractPublicIds(draft.formData);
           for (const pid of publicIds) {
-            await MediaService.deleteAssetByPublicId(pid).catch(() => {});
+            await MediaService.deleteDraftAsset(pid).catch(() => {});
           }
         }
         await OnboardingDraft.findByIdAndDelete(draft._id);
@@ -503,7 +503,7 @@ onboardingRouter.delete(
       if (Array.isArray(extraPublicIds) && extraPublicIds.length > 0) {
         for (const pid of extraPublicIds) {
           if (typeof pid === "string" && pid.trim()) {
-            await MediaService.deleteAssetByPublicId(pid.trim()).catch(() => {});
+            await MediaService.deleteDraftAsset(pid.trim()).catch(() => {});
           }
         }
       }
