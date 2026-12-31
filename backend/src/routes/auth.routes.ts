@@ -1,13 +1,11 @@
 import { Router, Request, Response, NextFunction } from "express";
-import mongoose from "mongoose";
 import jwt from "jsonwebtoken";
 import { AuthService } from "@/services/auth.service";
 import { OtpService } from "@/services/otp.service";
-import { MediaService } from "@/services/media.service";
+import { deleteDoctorWebsites, deleteHospitalWebsite } from "@/services/tenant-deletion.service";
 import { logAuditEvent } from "@/services/audit.service";
 import { getEnv } from "@/config/env";
 import {
-  registerSchema,
   loginSchema,
   forgotPasswordSendOtpSchema,
   forgotPasswordVerifyOtpSchema,
@@ -21,11 +19,6 @@ import {
   Doctor,
   Organization,
   User,
-  Appointment,
-  AIContent,
-  Review,
-  ChatbotConversation,
-  PlatformConfig,
   AdminSession,
 } from "@/models";
 import { UserRole } from "@/types";
@@ -43,8 +36,10 @@ async function verifyUserAuthorizationForSlug(
   targetSlug: string,
   doctorSlug?: string
 ): Promise<boolean> {
+  // Tenant admin portals (/[slug]/admin and /[slug]/[doctorSlug]/admin) strictly require
+  // that clinic/hospital's own admin account. Superadmin sessions must never auto-login here.
   if (user.role === UserRole.SUPERADMIN) {
-    return true;
+    return false;
   }
 
   // Load fresh user data from database to handle unlinked JWT claims
@@ -54,17 +49,18 @@ async function verifyUserAuthorizationForSlug(
   const effectiveDoctorId = (dbUser?.doctorProfileId || user.doctorProfileId)?.toString();
   const effectiveOrgId = (dbUser?.organizationId || user.organizationId)?.toString();
 
-  // Search by doctor slugs
-  const doctorSearchSlugs = doctorSlug ? [doctorSlug] : [targetSlug];
-  const doc = await Doctor.findOne({ slug: { $in: doctorSearchSlugs } });
+  // The same doctor link may exist on its own and inside several hospitals.
   const org = await Organization.findOne({ slug: targetSlug });
+  const doc = await Doctor.findOne({ slug: doctorSlug || targetSlug, organizationId: doctorSlug && org ? org._id : null });
 
+  // A contact email is public text that several websites may share, so it opens a panel only for an old
+  // account and an old profile that were never linked to anything.
   // 1. Strict Only Doctor Portal Isolation (e.g. /dr-parth-kadiya/admin)
   if (doc && !doc.organizationId && !doctorSlug) {
     if (effectiveRole === UserRole.ONLY_DOCTOR) {
       if (effectiveDoctorId && effectiveDoctorId === doc._id.toString()) return true;
       if (doc.userId && doc.userId.toString() === user.userId) return true;
-      if (effectiveEmail && doc.email && doc.email.toLowerCase() === effectiveEmail) return true;
+      if (!doc.userId && !effectiveDoctorId && effectiveEmail && doc.email?.toLowerCase() === effectiveEmail) return true;
     }
     return false;
   }
@@ -73,7 +69,7 @@ async function verifyUserAuthorizationForSlug(
   if (org && !doctorSlug) {
     if (effectiveRole === UserRole.HOSPITAL_ADMIN) {
       if (effectiveOrgId && effectiveOrgId === org._id.toString()) return true;
-      if (effectiveEmail && org.email && org.email.toLowerCase() === effectiveEmail) return true;
+      if (!effectiveOrgId && effectiveEmail && org.email?.toLowerCase() === effectiveEmail) return true;
     }
     return false;
   }
@@ -83,7 +79,7 @@ async function verifyUserAuthorizationForSlug(
     if (effectiveRole === UserRole.HOSPITAL_DOCTOR) {
       if (effectiveDoctorId && effectiveDoctorId === doc._id.toString()) return true;
       if (doc.userId && doc.userId.toString() === user.userId) return true;
-      if (effectiveEmail && doc.email && doc.email.toLowerCase() === effectiveEmail) return true;
+      if (!doc.userId && !effectiveDoctorId && effectiveEmail && doc.email?.toLowerCase() === effectiveEmail) return true;
     }
     if (effectiveRole === UserRole.HOSPITAL_ADMIN) {
       if (effectiveOrgId && effectiveOrgId === doc.organizationId.toString()) return true;
@@ -112,8 +108,7 @@ async function verifyUserAuthorizationForSlug(
       if (
         (effectiveDoctorId && website.doctorId?.toString() === effectiveDoctorId) ||
         (effectiveDoctorId && website.ownerId?.toString() === effectiveDoctorId) ||
-        website.ownerId?.toString() === user.userId ||
-        (doc && (website.doctorId?.toString() === doc._id.toString() || website.ownerId?.toString() === doc._id.toString()))
+        website.ownerId?.toString() === user.userId
       ) {
         return true;
       }
@@ -121,15 +116,13 @@ async function verifyUserAuthorizationForSlug(
       if (
         (effectiveOrgId && website.organizationId?.toString() === effectiveOrgId) ||
         (effectiveOrgId && website.ownerId?.toString() === effectiveOrgId) ||
-        website.ownerId?.toString() === user.userId ||
-        (org && (website.organizationId?.toString() === org._id.toString() || website.ownerId?.toString() === org._id.toString()))
+        website.ownerId?.toString() === user.userId
       ) {
         return true;
       }
     } else if (effectiveRole === UserRole.HOSPITAL_DOCTOR) {
       if (
-        (effectiveDoctorId && website.doctorId?.toString() === effectiveDoctorId) ||
-        (doc && website.doctorId?.toString() === doc._id.toString())
+        effectiveDoctorId && website.doctorId?.toString() === effectiveDoctorId
       ) {
         return true;
       }
@@ -175,11 +168,8 @@ export async function resolveUserDashboardUrl(user: {
     if (!doc) {
       doc = await Doctor.findOne({ userId: user.userId });
     }
-    if (!doc && effectiveEmail) {
-      doc = await Doctor.findOne({ email: effectiveEmail, organizationId: null });
-      if (!doc) {
-        doc = await Doctor.findOne({ email: effectiveEmail });
-      }
+    if (!doc && effectiveEmail && !effectiveDoctorId) {
+      doc = await Doctor.findOne({ email: effectiveEmail, organizationId: null, userId: null });
     }
     if (!doc) {
       const website = await Website.findOne({
@@ -218,7 +208,7 @@ export async function resolveUserDashboardUrl(user: {
     if (effectiveOrgId) {
       org = await Organization.findById(effectiveOrgId);
     }
-    if (!org && effectiveEmail) {
+    if (!org && effectiveEmail && !effectiveOrgId) {
       org = await Organization.findOne({ email: effectiveEmail });
     }
     if (!org) {
@@ -254,11 +244,11 @@ export async function resolveUserDashboardUrl(user: {
     if (effectiveDoctorId) {
       doc = await Doctor.findById(effectiveDoctorId);
     }
-    if (!doc && effectiveEmail) {
-      doc = await Doctor.findOne({ email: effectiveEmail });
-    }
     if (!doc) {
       doc = await Doctor.findOne({ userId: user.userId });
+    }
+    if (!doc && effectiveEmail && !effectiveDoctorId) {
+      doc = await Doctor.findOne({ email: effectiveEmail, organizationId: { $ne: null }, userId: null });
     }
 
     if (doc?.slug) {
@@ -301,86 +291,11 @@ export async function resolveUserDashboardUrl(user: {
     }
   }
 
-  // 5. Ultimate Fallback: lookup by user email across Doctor & Organization
-  if (effectiveEmail) {
-    const doc = await Doctor.findOne({ email: effectiveEmail });
-    if (doc?.slug) {
-      if (doc.organizationId) {
-        const org = await Organization.findById(doc.organizationId);
-        if (org?.slug) {
-          return {
-            dashboardUrl: `/${org.slug}/${doc.slug}/admin`,
-            slug: org.slug,
-            doctorSlug: doc.slug,
-            organizationSlug: org.slug,
-          };
-        }
-      }
-      return {
-        dashboardUrl: `/${doc.slug}/admin`,
-        slug: doc.slug,
-        doctorSlug: doc.slug,
-      };
-    }
-
-    const org = await Organization.findOne({ email: effectiveEmail });
-    if (org?.slug) {
-      return {
-        dashboardUrl: `/${org.slug}/admin`,
-        slug: org.slug,
-        organizationSlug: org.slug,
-      };
-    }
-  }
-
   return { dashboardUrl: "/admin/login" };
 }
 
-authRouter.post(
-  "/register",
-  authRateLimiter,
-  async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const validated = registerSchema.parse(req.body);
-      const ipAddress = req.ip || req.socket.remoteAddress;
-      const userAgent = req.headers["user-agent"];
-
-      const { user, token } = await AuthService.register({
-        ...validated,
-        ipAddress,
-        userAgent,
-      });
-
-      // Set secure HTTP-only cookie (cross-site in production: sameSite=none, secure=true)
-      const isProd = process.env.NODE_ENV === "production";
-      res.cookie("doczeno_session", token, {
-        httpOnly: true,
-        secure: isProd,
-        sameSite: isProd ? "none" : "lax",
-        maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-      });
-
-      res.status(201).json({
-        success: true,
-        message: "Registration successful",
-        data: {
-          user: {
-            id: user._id.toString(),
-            email: user.email,
-            name: user.name,
-            role: user.role,
-            organizationId: user.organizationId ? user.organizationId.toString() : null,
-            doctorProfileId: user.doctorProfileId ? user.doctorProfileId.toString() : null,
-          },
-          token,
-        },
-      });
-    } catch (error) {
-      next(error);
-    }
-  }
-);
-
+// There is deliberately no public registration: accounts are created only by the website forms (with an email code)
+// and by the superadmin.
 authRouter.post(
   "/login",
   authRateLimiter,
@@ -416,8 +331,8 @@ authRouter.post(
         return;
       }
 
-      // Enforce strict tenant authorization if targetSlug is specified
-      if (validated.targetSlug && user.role !== UserRole.SUPERADMIN) {
+      // Enforce strict tenant authorization if targetSlug is specified (including for Superadmin)
+      if (validated.targetSlug) {
         const isAuthorized = await verifyUserAuthorizationForSlug(
           {
             role: user.role,
@@ -521,7 +436,7 @@ authRouter.get(
       return;
     }
 
-    if (targetSlug && req.user!.role !== UserRole.SUPERADMIN) {
+    if (targetSlug) {
       const isAuthorized = await verifyUserAuthorizationForSlug(
         req.user!,
         String(targetSlug),
@@ -1415,127 +1330,20 @@ authRouter.delete(
         return;
       }
 
-      const ownerIds: (mongoose.Types.ObjectId | string)[] = [user._id];
-      const additionalPublicIds: string[] = [];
-
-      let deletedDoctorSitesCount = 0;
-
-      if (user.role === UserRole.ONLY_DOCTOR) {
-        const doctor = await Doctor.findOne({
+      if (user.role === UserRole.HOSPITAL_ADMIN) {
+        const organization = await Organization.findById(user.organizationId);
+        if (organization) await deleteHospitalWebsite(organization);
+      } else {
+        const doctors = await Doctor.find({
+          organizationId: user.role === UserRole.ONLY_DOCTOR ? null : { $ne: null },
           $or: [{ userId: user._id }, { _id: user.doctorProfileId }],
-        });
-
-        if (doctor) {
-          ownerIds.push(doctor._id);
-          if (doctor.doctorPhoto?.publicId) additionalPublicIds.push(doctor.doctorPhoto.publicId);
-          if (doctor.clinicLogo?.publicId) additionalPublicIds.push(doctor.clinicLogo.publicId);
-          if (Array.isArray(doctor.clinicPhotos)) {
-            doctor.clinicPhotos.forEach((p: any) => {
-              if (p?.publicId) additionalPublicIds.push(p.publicId);
-            });
-          }
-
-          const websiteCount = await Website.countDocuments({
-            $or: [{ doctorId: doctor._id }, { ownerId: user._id }],
-          });
-          if (websiteCount > 0) {
-            deletedDoctorSitesCount += 1;
-          }
-
-          await Website.deleteMany({ $or: [{ doctorId: doctor._id }, { ownerId: user._id }] });
-          await Appointment.deleteMany({ doctorId: doctor._id });
-          await Review.deleteMany({ doctorId: doctor._id });
-          await AIContent.deleteMany({ $or: [{ doctorId: doctor._id }, { ownerId: user._id }] });
-          await ChatbotConversation.deleteMany({
-            $or: [{ doctorId: doctor._id }, { "scope.doctorId": doctor._id }],
-          });
-          await Doctor.findByIdAndDelete(doctor._id);
-        }
-      } else if (user.role === UserRole.HOSPITAL_DOCTOR) {
-        const doctor = await Doctor.findOne({
-          $or: [{ userId: user._id }, { _id: user.doctorProfileId }],
-        });
-
-        if (doctor) {
-          ownerIds.push(doctor._id);
-          if (doctor.doctorPhoto?.publicId) additionalPublicIds.push(doctor.doctorPhoto.publicId);
-
-          const websiteCount = await Website.countDocuments({
-            $or: [{ doctorId: doctor._id }, { ownerId: user._id }],
-          });
-          if (websiteCount > 0) {
-            deletedDoctorSitesCount += 1;
-          }
-
-          await Website.deleteMany({ $or: [{ doctorId: doctor._id }, { ownerId: user._id }] });
-          await Appointment.deleteMany({ doctorId: doctor._id });
-          await Review.deleteMany({ doctorId: doctor._id });
-          await AIContent.deleteMany({ $or: [{ doctorId: doctor._id }, { ownerId: user._id }] });
-          await ChatbotConversation.deleteMany({
-            $or: [{ doctorId: doctor._id }, { "scope.doctorId": doctor._id }],
-          });
-          await Doctor.findByIdAndDelete(doctor._id);
-        }
-      } else if (user.role === UserRole.HOSPITAL_ADMIN) {
-        const organization = await Organization.findOne({
-          $or: [{ ownerId: user._id }, { _id: user.organizationId }],
-        });
-
-        if (organization) {
-          ownerIds.push(organization._id);
-          if (organization.logo?.publicId) additionalPublicIds.push(organization.logo.publicId);
-          if (Array.isArray(organization.galleryPhotos)) {
-            organization.galleryPhotos.forEach((p: any) => {
-              if (p?.publicId) additionalPublicIds.push(p.publicId);
-            });
-          }
-
-          const hospitalDoctors = await Doctor.find({ organizationId: organization._id });
-          for (const hd of hospitalDoctors) {
-            ownerIds.push(hd._id);
-            if (hd.doctorPhoto?.publicId) additionalPublicIds.push(hd.doctorPhoto.publicId);
-            if (hd.userId) {
-              ownerIds.push(hd.userId.toString());
-              await User.findByIdAndDelete(hd.userId);
-            }
-          }
-
-          const websiteCount = await Website.countDocuments({
-            organizationId: organization._id,
-          });
-          if (websiteCount > 0) {
-            deletedDoctorSitesCount += hospitalDoctors.length || 1;
-          }
-
-          await Website.deleteMany({ organizationId: organization._id });
-          await Appointment.deleteMany({ organizationId: organization._id });
-          await Review.deleteMany({ organizationId: organization._id });
-          await AIContent.deleteMany({ organizationId: organization._id });
-          await ChatbotConversation.deleteMany({
-            $or: [
-              { organizationId: organization._id },
-              { "scope.organizationId": organization._id },
-            ],
-          });
-          await Doctor.deleteMany({ organizationId: organization._id });
-          await Organization.findByIdAndDelete(organization._id);
-        }
+        } as any);
+        if (doctors.length) await deleteDoctorWebsites(doctors);
       }
 
-      // Purge all media from Cloudinary and DB
-      await MediaService.purgeAllTenantMedia(ownerIds, additionalPublicIds);
-
-      // Delete the user record itself
+      // An account without a website is not found through one.
+      await AdminSession.deleteMany({ userId: user._id });
       await User.findByIdAndDelete(user._id);
-
-      // Increment deleted count in PlatformConfig for Superadmin visibility
-      if (deletedDoctorSitesCount > 0) {
-        await PlatformConfig.findOneAndUpdate(
-          {},
-          { $inc: { deletedDoctorsCount: deletedDoctorSitesCount } },
-          { upsert: true }
-        );
-      }
 
       // Clear authentication cookie
       const isProd = process.env.NODE_ENV === "production";

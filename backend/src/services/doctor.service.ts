@@ -1,8 +1,9 @@
-import { Doctor, IDoctor, Organization, Website, Media } from "@/models";
+import {scheduleWrite} from "@/services/appointment-schedule-guard";
+import { Doctor, IDoctor, Organization, Media } from "@/models";
 import { logAuditEvent } from "./audit.service";
 import { MediaService } from "./media.service";
 import { AuthUserPayload } from "@/types";
-import { RESERVED_SLUGS } from "@/constants/healthcare";
+import { checkDoctorSlugChange, doctorSlugFromName, isSlugTaken, parseSlug, saveDoctorSlug } from "./slug.service";
 import { resolveDoctorByIdOrSlug } from "@/utils/entity-resolver";
 import { AppError } from "@/utils/api-error";
 
@@ -11,7 +12,14 @@ export class DoctorService {
     data: Partial<IDoctor>,
     actor?: AuthUserPayload
   ): Promise<IDoctor> {
-    const doctor = await Doctor.create(data);
+    const owner = data.organizationId ? "HOSPITAL_DOCTOR" : "ONLY_DOCTOR";
+    const slug = parseSlug(owner, data.slug || doctorSlugFromName(data.doctorName || ""));
+    if (await isSlugTaken(owner, slug, { organizationId: data.organizationId })) {
+      throw new AppError("This website link is already taken. Please choose another link.", 409, "SLUG_TAKEN");
+    }
+    await MediaService.assertPhotosFree([(data as any).doctorPhoto, (data as any).clinicLogo, ...((data as any).clinicPhotos || [])]);
+    const doctor = await Doctor.create({ ...data, slug });
+    await MediaService.attachUpdatedPhotos(data, doctor._id, "DOCTOR");
 
     if (actor) {
       await logAuditEvent({
@@ -49,55 +57,10 @@ export class DoctorService {
     );
     if (!existing) return null;
 
-    if (updateData.slug && typeof updateData.slug === "string") {
-      const newSlug = updateData.slug.trim().toLowerCase().replace(/^-+|-+$/g, "");
-      if (newSlug !== existing.slug) {
-        if (newSlug.length < 2 || newSlug.length > 60 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(newSlug)) {
-          throw new AppError("Website link must be 2–60 lowercase letters, numbers, or single hyphens.", 400, "INVALID_SLUG");
-        }
-        if (RESERVED_SLUGS.includes(newSlug as any)) {
-          throw new AppError("This website link is reserved. Please choose another link.", 400, "RESERVED_SLUG");
-        }
+    const newSlug = await checkDoctorSlugChange(existing, updateData.slug);
+    delete updateData.slug;
 
-        if (existing.organizationId) {
-          // Scoped under parent hospital
-          const duplicate = await Doctor.findOne({
-            organizationId: existing.organizationId,
-            slug: newSlug,
-            _id: { $ne: existing._id },
-          });
-          if (duplicate) {
-            throw new AppError("This doctor website link is already used in this hospital.", 409, "SLUG_TAKEN");
-          }
-
-          const parentOrg = await Organization.findById(existing.organizationId);
-          const parentSlug = parentOrg?.slug || "";
-          const childWebSlug = parentSlug ? `${parentSlug}-${newSlug}` : newSlug;
-
-          updateData.slug = newSlug;
-          await Website.updateMany(
-            { doctorId: existing._id },
-            { $set: { slug: childWebSlug } }
-          );
-        } else {
-          // Autonomous / Only Doctor root slug
-          const [existingOrg, existingWebsite, existingDoc] = await Promise.all([
-            Organization.findOne({ slug: newSlug }),
-            Website.findOne({ slug: newSlug, doctorId: { $ne: existing._id } }),
-            Doctor.findOne({ organizationId: null, slug: newSlug, _id: { $ne: existing._id } }),
-          ]);
-          if (existingOrg || existingWebsite || existingDoc) {
-            throw new AppError("This website link is already taken. Please choose another link.", 409, "SLUG_TAKEN");
-          }
-
-          updateData.slug = newSlug;
-          await Website.updateMany(
-            { doctorId: existing._id },
-            { $set: { slug: newSlug } }
-          );
-        }
-      }
-    }
+    await MediaService.attachUpdatedPhotos(updateData, existing._id, "DOCTOR");
 
     // Doctor photo replacement: Clean up old photo permanently from Cloudinary & Media collection
     if (
@@ -110,11 +73,6 @@ export class DoctorService {
       const oldPublicId = existing.doctorPhoto.publicId;
       await MediaService.destroyCloudinaryAsset(oldPublicId);
       await Media.deleteMany({ publicId: oldPublicId });
-    }
-
-    // Mark newly attached doctorPhoto as attached in Media collection
-    if (updateData.doctorPhoto && updateData.doctorPhoto.publicId) {
-      await MediaService.markMediaAsAttached([updateData.doctorPhoto], existing._id, "DOCTOR");
     }
 
     // Disallow deleting/emptying doctorPhoto (doctor photo can only be replaced, never emptied)
@@ -169,11 +127,12 @@ export class DoctorService {
       }
     }
 
-    const updated = await Doctor.findOneAndUpdate(
+    if (newSlug) await saveDoctorSlug(existing, newSlug);
+    const updated = await scheduleWrite("doctor",existing._id,updateData,async()=>Doctor.findOneAndUpdate(
       { _id: existing._id },
       { $set: updateData },
       { new: true, runValidators: true }
-    );
+    ));
 
     if (updated && actor) {
       await logAuditEvent({
@@ -185,7 +144,7 @@ export class DoctorService {
         entityId: id,
         organizationId: updated.organizationId ? updated.organizationId.toString() : null,
         doctorId: id,
-        details: updateData as Record<string, unknown>,
+        details: { ...updateData, ...(newSlug ? { slug: newSlug } : {}) } as Record<string, unknown>,
       });
     }
 

@@ -1,15 +1,6 @@
 import { z } from "zod";
 import { UserRole } from "@/types";
 
-export const registerSchema = z.object({
-  email: z.string().email("Valid email is required"),
-  password: z.string().min(6, "Password must be at least 6 characters"),
-  name: z.string().min(2, "Name must be at least 2 characters"),
-  role: z.nativeEnum(UserRole).default(UserRole.ONLY_DOCTOR),
-  organizationId: z.string().optional(),
-  doctorProfileId: z.string().optional(),
-});
-
 export const loginSchema = z.object({
   email: z.string().email("Valid email is required"),
   password: z.string().min(1, "Password is required"),
@@ -116,5 +107,7 @@ export const appointmentCreateSchema = z.object({
   appointmentDate: z.coerce.date(),
   timeSlot: z.string().min(1, "Time slot is required"),
   notes: z.string().min(2, "Patient medical concern / reason for visit is required"),
+  formHold: z.string().uuid().optional(),
+  scheduledStart: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
   source: z.enum(["WEBSITE_FORM", "SLUG_ADMIN", "WALK_IN"]).optional(),
 });

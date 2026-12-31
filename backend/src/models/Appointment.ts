@@ -12,6 +12,11 @@ export interface IAppointment extends Document {
   timeSlot: string;
   slotKey?: string;
   tokenNumber?: number;
+  scheduledStart?: string;
+  scheduledTime?: string;
+  checkedInAt?: Date;
+  startedAt?: Date;
+  finishedAt?: Date;
   status: "PENDING" | "CONFIRMED" | "CANCELLED" | "COMPLETED" | "PATIENT_NOT_COME";
   notes: string;
   source?: string;
@@ -80,6 +85,11 @@ const AppointmentSchema = new Schema<IAppointment>(
       trim: true,
       index: true,
     },
+    scheduledStart: String,
+    scheduledTime: String,
+    checkedInAt: Date,
+    startedAt: Date,
+    finishedAt: Date,
     tokenNumber: {
       type: Number,
       index: true,
@@ -119,17 +129,26 @@ const AppointmentSchema = new Schema<IAppointment>(
   }
 );
 
+// Only new, non-cancelled visits own a time. Legacy session tickets are backfilled logically during availability checks.
+AppointmentSchema.index({ doctorId: 1, appointmentDate: 1, scheduledStart: 1 }, {
+  name: "appointment_time_unique", unique: true,
+  partialFilterExpression: {scheduledStart: {$type:"string"}, status: {$in:["PENDING","CONFIRMED","COMPLETED","PATIENT_NOT_COME"]}}
+});
 // Random IDs are unique platform-wide. Older sequential IDs repeat between clinics
 // and sort before "DZ-", so they stay outside this index.
 AppointmentSchema.index(
   { appointmentId: -1 },
   { name: "appointment_reference_unique", unique: true, partialFilterExpression: { appointmentId: { $gte: "DZ-" } } }
 );
-// Two chats that confirm the same visit at the same moment both start as PENDING, so the
-// database accepts only one. Cancelled visits and records without a key are not affected.
+// Prevent duplicate active bookings for the same doctor, day, slot, phone and patient name
+// across both active statuses (PENDING & CONFIRMED). Cancelled visits and records without a key are unaffected.
 AppointmentSchema.index(
   { visitKey: 1 },
-  { name: "appointment_visit_unique", unique: true, partialFilterExpression: { visitKey: { $type: "string" }, status: "PENDING" } }
+  {
+    name: "appointment_visit_unique",
+    unique: true,
+    partialFilterExpression: { visitKey: { $type: "string" }, status: { $in: ["PENDING", "CONFIRMED"] } },
+  }
 );
 AppointmentSchema.index({ appointmentId: 1, doctorId: 1 });
 AppointmentSchema.index({ appointmentId: 1, organizationId: 1 });

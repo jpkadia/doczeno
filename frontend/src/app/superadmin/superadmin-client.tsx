@@ -218,7 +218,7 @@ export function SuperadminClient({
               patientName: a.patientName,
               patientPhone: a.patientPhone,
               appointmentDate: a.appointmentDate ? (new Date(a.appointmentDate).toISOString().split("T")[0] || "") : "",
-              timeSlot: a.timeSlot || a.preferredTimeSlot || "Morning",
+              timeSlot: a.scheduledTime || a.timeSlot || a.preferredTimeSlot || "—",
               status: a.status,
               doctorId: a.doctorId ? { doctorName: a.doctorId.doctorName, specialization: a.doctorId.specialization } : null,
               organizationId: a.organizationId ? { name: a.organizationId.name } : null,

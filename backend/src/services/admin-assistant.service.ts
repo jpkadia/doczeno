@@ -1099,7 +1099,7 @@ export class AdminAssistantService {
             .populate("organizationId", "name")
             .sort({ appointmentDate: -1, createdAt: -1 })
             .limit(limit)
-            .select("appointmentId tokenNumber patientName patientAge patientPhone appointmentDate timeSlot status source notes doctorId organizationId")
+            .select("appointmentId tokenNumber patientName patientAge patientPhone appointmentDate timeSlot scheduledTime status source notes doctorId organizationId")
             .lean(),
         ]);
 
@@ -1115,7 +1115,7 @@ export class AdminAssistantService {
               doctorName: a.doctorId?.doctorName ? `Dr. ${a.doctorId.doctorName}` : "N/A",
               hospitalName: a.organizationId?.name || null,
               date: a.appointmentDate ? new Date(a.appointmentDate).toISOString().split("T")[0] : "N/A",
-              timeSlot: a.timeSlot,
+              timeSlot: a.scheduledTime || a.timeSlot,
               status: a.status,
               source: a.source || "WEBSITE_FORM",
               notes: a.notes,

@@ -47,9 +47,9 @@ describe("Photos after a website is published", () => {
   });
 
   it("removes only the photo that was deleted, not the other one", async () => {
-    const { doctor } = await createOnlyDoctorFixture({ slug: "photo-clinic" });
+    const { doctor, token } = await createOnlyDoctorFixture({ slug: "photo-clinic" });
     await Doctor.updateOne({ _id: doctor._id }, { $set: { doctorPhoto: asset("face"), clinicLogo: asset("logo") } });
-    await request(app).post("/api/v1/media/delete-asset").send({ publicId: "logo", assetUrl: asset("logo").url });
+    await request(app).post("/api/v1/media/delete-asset").set("Authorization", "Bearer " + token).send({ publicId: "logo", assetUrl: asset("logo").url });
     const after = await Doctor.findById(doctor._id).lean();
     expect(after?.doctorPhoto?.publicId).toBe("face");
     expect(after?.clinicLogo?.publicId).toBeUndefined();

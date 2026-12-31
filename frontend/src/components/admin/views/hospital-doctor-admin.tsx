@@ -26,7 +26,7 @@ import { cn } from "@/lib/utils";
 import { AdminShell, NavItem } from "../admin-shell";
 import { LiveOpdQueueCard } from "../live-opd-queue-card";
 import { ClinicQrCard } from "../clinic-qr-dialog";
-import { fetchDoctorLiveSlots, LiveSlotOption, formatSlotSelectLabel } from "@/lib/appointment-slots";
+import { useConsultationTimes, formatSlotSelectLabel } from "@/lib/appointment-slots";
 import { Card, CardHeader, CardTitle, CardContent, CardDescription, CardFooter } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -127,6 +127,7 @@ export interface DoctorAppointmentItem {
   patientAge?: number;
   patientPhone: string;
   appointmentDate: string;
+  checkedInAt?: string;
   timeSlot: string;
   status: "PENDING" | "CONFIRMED" | "CANCELLED" | "COMPLETED" | "PATIENT_NOT_COME";
   notes?: string;
@@ -144,7 +145,6 @@ export function HospitalDoctorAdmin({
   initialData,
   initialAppointments = [],
   onSave,
-  onUpdateAppointmentStatus,
   onLogout,
 }: HospitalDoctorAdminProps) {
   const [activeTab, setActiveTab] = React.useState("dashboard");
@@ -253,7 +253,7 @@ export function HospitalDoctorAdmin({
   };
 
   const [queueRefreshTick, setQueueRefreshTick] = React.useState(0);
-  const [liveSlots, setLiveSlots] = React.useState<LiveSlotOption[]>([]);
+
 
   const handleStatusChange = async (
     appointmentId: string,
@@ -265,10 +265,9 @@ export function HospitalDoctorAdmin({
         prev.map((a) => (a.id === appointmentId ? { ...a, status } : a))
       );
       setQueueRefreshTick((t) => t + 1);
+      window.dispatchEvent(new Event("doczeno-visits"));
       toast.success(`Appointment status updated to ${status === "PATIENT_NOT_COME" ? "Patient Not Come" : status}`);
-      if (onUpdateAppointmentStatus) {
-        await onUpdateAppointmentStatus(appointmentId, status);
-      }
+
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to update status";
       toast.error(msg);
@@ -285,6 +284,7 @@ export function HospitalDoctorAdmin({
       await apiClient.delete(`/appointments/${deleteApptId}`);
       setAppointments((prev) => prev.filter((a) => a.id !== deleteApptId));
       setQueueRefreshTick((t) => t + 1);
+      window.dispatchEvent(new Event("doczeno-visits"));
       toast.success("Appointment permanently deleted from database");
       setDeleteApptId(null);
     } catch (err: unknown) {
@@ -300,30 +300,16 @@ export function HospitalDoctorAdmin({
   const [bookName, setBookName] = React.useState("");
   const [bookAge, setBookAge] = React.useState("");
   const [bookPhone, setBookPhone] = React.useState("");
-  const [bookDate, setBookDate] = React.useState(() => new Date().toISOString().split("T")[0] || "");
-  const [bookSlot, setBookSlot] = React.useState("Regular Consultation");
+  const [bookDate, setBookDate] = React.useState(() =>
+    new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" })
+  );
+  const [bookSlot, setBookSlot] = React.useState("");
   const [bookNotes, setBookNotes] = React.useState("");
   const [isBookingSubmitting, setIsBookingSubmitting] = React.useState(false);
 
-  React.useEffect(() => {
-    if (!bookModalOpen || !data.id || !bookDate) return;
-    let cancelled = false;
-    fetchDoctorLiveSlots({
-      doctorId: data.id,
-      organizationId: parentHospital.organizationId,
-      date: bookDate,
-    }).then((res) => {
-      if (cancelled || !res) return;
-      setLiveSlots(res.slots || []);
-      const firstOpen = res.slots.find((s) => !s.isFull) || res.slots[0];
-      if (firstOpen) {
-        setBookSlot(firstOpen.displayLabel);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [bookModalOpen, data.id, parentHospital.organizationId, bookDate]);
+  const {times:liveSlots,loading:loadingTimes}=useConsultationTimes(bookModalOpen,data.id,parentHospital.organizationId,bookDate,setBookSlot);
+  const chosenTime=liveSlots.find(s=>s.displayLabel===bookSlot);
+
 
   const handleAdminBookDoctorAppointment = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -331,6 +317,7 @@ export function HospitalDoctorAdmin({
       toast.error("Please fill in patient name, phone number, and appointment date.");
       return;
     }
+    if(!chosenTime?.scheduledStart){toast.error("Please select an available consultation time.");return;}
     setIsBookingSubmitting(true);
     try {
       const res: any = await apiClient.post("/appointments", {
@@ -340,7 +327,7 @@ export function HospitalDoctorAdmin({
         patientAge: Number(bookAge) || 30,
         patientPhone: bookPhone.trim(),
         appointmentDate: new Date(bookDate),
-        timeSlot: bookSlot,
+        timeSlot: chosenTime.sessionLabel, scheduledStart:chosenTime.scheduledStart,
         notes: bookNotes.trim() || "Doctor walk-in consultation",
         source: "SLUG_ADMIN",
       });
@@ -348,7 +335,7 @@ export function HospitalDoctorAdmin({
       const newAppt = res?.data?.appointment || res?.data;
       const genId = res?.data?.appointmentId || newAppt?.appointmentId;
       const genToken = res?.data?.tokenNumber ?? newAppt?.tokenNumber;
-      const resolvedSlot = res?.data?.timeSlot || bookSlot;
+      const resolvedSlot = res?.data?.scheduledTime || res?.data?.timeSlot || bookSlot;
       if (newAppt) {
         setAppointments((prev) => [
           {
@@ -368,6 +355,7 @@ export function HospitalDoctorAdmin({
         ]);
       }
       setQueueRefreshTick((t) => t + 1);
+      window.dispatchEvent(new Event("doczeno-visits"));
       toast.success(
         `Appointment booked! ID: ${genId || ""}${typeof genToken === "number" ? ` • Token #${genToken}` : ""}`
       );
@@ -495,6 +483,15 @@ export function HospitalDoctorAdmin({
         headerClassName: "text-right",
         cell: (appt) => (
           <div className="flex items-center justify-end gap-1 whitespace-nowrap">
+            {["PENDING","CONFIRMED"].includes(appt.status) && appt.appointmentDate?.slice(0,10)===new Date().toLocaleDateString("en-CA",{timeZone:"Asia/Kolkata"}) && (
+              <Button size="sm" variant="outline" className="h-7 px-2 text-[11px]" disabled={!!appt.checkedInAt}
+                onClick={async()=>{try {
+                  await apiClient.patch("/appointments/"+appt.id+"/status",{status:"CHECKED_IN"});
+                  window.dispatchEvent(new Event("doczeno-visits"));
+                } catch(e){toast.error(e instanceof Error?e.message:"Check-in failed");}}}>
+                {appt.checkedInAt?"Checked in":"Check in"}
+              </Button>
+            )}
             {appt.status === "CANCELLED" ? (
               <span className="inline-flex items-center text-xs text-rose-600 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded font-medium mr-1">
                 Cancelled (Permanent)
@@ -511,7 +508,7 @@ export function HospitalDoctorAdmin({
                     Completed
                   </Button>
                 )}
-                {appt.status !== "PATIENT_NOT_COME" && (
+                {appt.status !== "PATIENT_NOT_COME" ? (
                   <Button
                     size="sm"
                     variant="outline"
@@ -519,6 +516,15 @@ export function HospitalDoctorAdmin({
                     className="text-[10px] h-7 px-2 border-rose-300 text-rose-700 hover:bg-rose-50"
                   >
                     Not Come
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => handleStatusChange(appt.id, "CONFIRMED")}
+                    className="text-[10px] h-7 px-2 border-emerald-300 text-emerald-700 hover:bg-emerald-50"
+                  >
+                    Restore
                   </Button>
                 )}
                 {appt.status !== "COMPLETED" && (
@@ -697,11 +703,11 @@ export function HospitalDoctorAdmin({
                 type="HOSPITAL_DOCTOR"
                 orgId={parentHospital?.organizationId}
                 excludeId={data.id}
-                placeholder="Enter new doctor slug (e.g. dr-priya-sharma)"
+                placeholder="priya-sharma"
                 hint={
                   slugValue
                     ? `Live website address will be: /${parentHospital?.organizationSlug || "hospital"}/${slugValue}`
-                    : "Enter a new slug to change your doctor URL handle."
+                    : "\"dr-\" is fixed. Enter only the part after it. The old link stops working after the change."
                 }
                 required={false}
               />
@@ -997,30 +1003,7 @@ export function HospitalDoctorAdmin({
           <LiveOpdQueueCard
             doctorId={data.id}
             refreshTrigger={queueRefreshTick}
-            onQueueAdvanced={async () => {
-              try {
-                const res = await apiClient.get<{ success: boolean; data?: { appointments?: any[] } }>("/appointments");
-                if (res?.success && res.data?.appointments) {
-                  setAppointments(
-                    res.data.appointments.map((a: any) => ({
-                      id: a._id || a.id,
-                      appointmentId: a.appointmentId || "",
-                      tokenNumber: typeof a.tokenNumber === "number" ? a.tokenNumber : undefined,
-                      source: a.source || "WEBSITE_FORM",
-                      patientName: a.patientName,
-                      patientPhone: a.patientPhone,
-                      patientAge: a.patientAge,
-                      appointmentDate: a.appointmentDate ? (new Date(a.appointmentDate).toISOString().split("T")[0] || "") : "",
-                      timeSlot: a.timeSlot || "Regular Consultation",
-                      status: a.status,
-                      notes: a.notes,
-                    }))
-                  );
-                }
-              } catch {
-                // Keep existing state
-              }
-            }}
+            onQueueAdvanced={() => window.dispatchEvent(new Event("doczeno-visits"))}
           />
           <Card className="bg-white border-slate-200">
           <CardHeader>
@@ -1126,23 +1109,12 @@ export function HospitalDoctorAdmin({
               <div className="space-y-1">
                 <label className="text-xs font-semibold text-slate-700">Time Slot *</label>
                 <select
-                  value={bookSlot}
+                  value={chosenTime?.displayLabel || ""}
                   onChange={(e) => setBookSlot(e.target.value)}
                   className="w-full h-9 rounded-md border border-slate-200 bg-white px-3 text-xs text-slate-800 outline-none focus:border-[#1a76d1]"
                 >
-                  {liveSlots.length > 0 ? (
-                    liveSlots.map((sl) => (
-                      <option key={sl.slotKey} value={sl.displayLabel} disabled={sl.isFull}>
-                        {formatSlotSelectLabel(sl)}
-                      </option>
-                    ))
-                  ) : (
-                    <>
-                      <option value="Morning (09:00 AM - 01:00 PM)">Morning (09:00 AM - 01:00 PM)</option>
-                      <option value="Evening (05:00 PM - 08:00 PM)">Evening (05:00 PM - 08:00 PM)</option>
-                      <option value="Regular Consultation">Regular Consultation</option>
-                    </>
-                  )}
+                  <option value="" disabled>{loadingTimes ? "Checking availability…" : !liveSlots.length ? "No available times" : bookSlot && !chosenTime ? "Time taken. Select another" : "Select a 12-minute visit (IST)"}</option>
+                  {liveSlots.map(sl=><option key={sl.slotKey} value={sl.displayLabel}>{formatSlotSelectLabel(sl)}</option>)}
                 </select>
               </div>
             </div>

@@ -1,30 +1,27 @@
+import { clock, minute, scheduledRanges, windows, VISIT_MINUTES, HOLD_MS } from "./appointment-plan";
+import { AppointmentHold } from "@/models/AppointmentHold";
+import { changed } from "./appointment-events";
 import mongoose from "mongoose";
 import { createHash } from "node:crypto";
 import { fitReason } from "./chatbot-directory";
 import { storedReason } from "./chatbot-specialty";
 import { generateAppointmentId } from "@/utils/appointment-id";
-import {
-  Appointment,
-  IAppointment,
-  Doctor,
-  SlotCounter,
-} from "@/models";
+import { Appointment, IAppointment, Doctor, SlotCounter } from "@/models";
 import {
   DAY_NAMES,
-  DayScheduleItem,
-  DaySlotInfo,
   getISTDateParts,
   isDayClosed,
   parseDateInputToParts,
   validateAppointmentBookingDate,
 } from "./appointment-schedule.service";
 import { logAuditEvent } from "./audit.service";
-import {
-  resolveDoctorByIdOrSlug,
-  resolveOrganizationByIdOrSlug,
-} from "@/utils/entity-resolver";
+import { resolveDoctorByIdOrSlug, resolveOrganizationByIdOrSlug } from "@/utils/entity-resolver";
 
 export interface ResolvedSlotOption {
+  paused?: boolean;
+  resumeAt?: Date | null;
+  availableStarts?: string[];
+  conflict?: boolean;
   slotKey: string;
   startTime: string;
   endTime: string;
@@ -40,6 +37,9 @@ export interface ResolvedSlotOption {
 }
 
 export interface BookAppointmentInput {
+  scheduledStart?: string;
+  replaceId?: string;
+  formHold?: string;
   // Server-assigned once per reviewed chatbot draft. Retries share MongoDB's unique _id.
   chatbotBookingKey?: string;
   reviewedDoctor?: { name: string; specialization: string };
@@ -60,6 +60,7 @@ export interface BookAppointmentInput {
 }
 
 export interface BookAppointmentResult {
+  scheduledTime: string;
   appointment: IAppointment;
   appointmentId: string;
   tokenNumber: number;
@@ -104,11 +105,7 @@ export function normalizeDateKey(dateInput?: Date | string | null): string {
     if (parsed) return parsed.dateStr;
   }
   if (dateInput instanceof Date && !isNaN(dateInput.getTime())) {
-    if (
-      dateInput.getUTCHours() === 0 &&
-      dateInput.getUTCMinutes() === 0 &&
-      dateInput.getUTCSeconds() === 0
-    ) {
+    if (dateInput.getUTCHours() === 0 && dateInput.getUTCMinutes() === 0 && dateInput.getUTCSeconds() === 0) {
       const y = dateInput.getUTCFullYear();
       const m = String(dateInput.getUTCMonth() + 1).padStart(2, "0");
       const d = String(dateInput.getUTCDate()).padStart(2, "0");
@@ -141,13 +138,14 @@ export function formatTime24To12(time24: string): string {
   return `${String(h12).padStart(2, "0")}:${String(m).padStart(2, "0")} ${ampm}`;
 }
 
-function parseTimeToMinutes(timeStr: string): number | null {
+export function parseTimeToMinutes(timeStr: string): number | null {
   const t = timeStr.trim().toLowerCase();
   const m12 = t.match(/(\d{1,2})(?::(\d{2}))?\s*(am|pm)/i);
   if (m12 && m12[1] && m12[3]) {
     let h = parseInt(m12[1], 10);
     const min = m12[2] ? parseInt(m12[2], 10) : 0;
     const mer = m12[3].toLowerCase();
+    if (h < 1 || h > 12 || min > 59) return null;
     if (mer === "pm" && h < 12) h += 12;
     if (mer === "am" && h === 12) h = 0;
     return h * 60 + min;
@@ -189,15 +187,18 @@ export function inferSlotKeyFromLabel(timeSlot?: string): string {
   if (range24 && range24[1] && range24[2]) {
     return `${range24[1].padStart(5, "0")}-${range24[2].padStart(5, "0")}`;
   }
+  const rangeAny = raw.match(/(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*[-–—]\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)/i);
+  if (rangeAny && rangeAny[1] && rangeAny[2]) {
+    const startMin = parseTimeToMinutes(rangeAny[1]);
+    const endMin = parseTimeToMinutes(rangeAny[2]);
+    if (startMin !== null && endMin !== null && endMin > startMin) {
+      return `${clock(startMin)}-${clock(endMin)}`;
+    }
+  }
   return raw.toUpperCase().replace(/\s+/g, "_");
 }
 
-function createApiError(
-  message: string,
-  status: number,
-  code: string,
-  extra?: Record<string, any>
-): Error {
+function createApiError(message: string, status: number, code: string, extra?: Record<string, any>): Error {
   const err: any = new Error(message);
   err.status = status;
   err.code = code;
@@ -210,24 +211,46 @@ function istNow() {
   return { dateKey: getISTDateParts().dateStr, minute: minutes.getUTCHours() * 60 + minutes.getUTCMinutes() };
 }
 
-/** True once today's slot is over. Undated and overnight sessions are never treated as over. */
-function hasSlotEnded(dateKey: string, startTime: string | undefined, endTime: string | undefined, now: { dateKey: string; minute: number }) {
-  if (dateKey !== now.dateKey || !startTime || !endTime) return false;
-  const start = parseTimeToMinutes(startTime);
-  const end = parseTimeToMinutes(endTime);
-  return start !== null && end !== null && end > start && now.minute >= end;
+// Serialize writes for one doctor. The document write makes concurrent MongoDB
+// transactions retry against a fresh schedule, also across processes.
+mongoose.set("transactionAsyncLocalStorage", true);
+const localWrites = new Map<string, Promise<void>>();
+export async function appointmentWrite<T>(doctorId: string, work: () => Promise<T>): Promise<T> {
+  const previous = localWrites.get(doctorId) ?? Promise.resolve();
+  let unlock!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    unlock = resolve;
+  });
+  localWrites.set(doctorId, gate);
+  await previous;
+  try {
+    await Promise.all([Appointment.init(), SlotCounter.init(), AppointmentHold.init()]);
+    let org: unknown;
+    const result = await mongoose.connection.transaction(
+      async () => {
+        const row = await Doctor.findOneAndUpdate(
+          { _id: doctorId },
+          { $inc: { bookingRevision: 1 } },
+          { timestamps: false }
+        )
+          .select("organizationId")
+          .lean();
+        if (!row) throw createApiError("Doctor not found", 404, "DOCTOR_NOT_FOUND");
+        org = row.organizationId;
+        return work();
+      },
+      { readPreference: "primary", writeConcern: { w: "majority" } }
+    );
+    changed(doctorId, org);
+    return result;
+  } finally {
+    unlock();
+    if (localWrites.get(doctorId) === gate) localWrites.delete(doctorId);
+  }
 }
 
-let slotCounterIndexPromise: Promise<void> | null = null;
-async function ensureSlotCounterIndex(): Promise<void> {
-  if (!slotCounterIndexPromise) {
-    slotCounterIndexPromise = SlotCounter.init()
-      .then(() => undefined)
-      .catch(() => {
-        slotCounterIndexPromise = null;
-      });
-  }
-  await slotCounterIndexPromise;
+export function labelForStart(start: string) {
+  return buildSlotDisplayLabel(start, clock(minute(start) + VISIT_MINUTES));
 }
 
 export class AppointmentBookingService {
@@ -238,6 +261,7 @@ export class AppointmentBookingService {
     doctor: any;
     org?: any;
     dateInput: Date | string;
+    ignoreHold?: string;
   }): Promise<{
     dateKey: string;
     dayOfWeek: string;
@@ -248,8 +272,8 @@ export class AppointmentBookingService {
     const { doctor, org, dateInput } = params;
     const dateKey = normalizeDateKey(dateInput);
     const parts = dateKey.split("-").map((n) => parseInt(n, 10));
-    const dateObj = new Date(parts[0] || 2026, (parts[1] || 1) - 1, parts[2] || 1);
-    const dayOfWeek = DAY_NAMES[dateObj.getDay()] || "Monday";
+    const dateObj = new Date(Date.UTC(parts[0] || 2026, (parts[1] || 1) - 1, parts[2] || 1));
+    const dayOfWeek = DAY_NAMES[dateObj.getUTCDay()] || "Monday";
 
     const scheduleRaw: string | undefined = doctor?.consultationHours || org?.workingHours;
     const weeklyOffRaw: string | undefined = doctor?.weeklyOff || org?.weeklyOff;
@@ -265,69 +289,125 @@ export class AppointmentBookingService {
       };
     }
 
-    let rawSlots: DaySlotInfo[] = [];
-    if (scheduleRaw && typeof scheduleRaw === "string" && scheduleRaw.trim()) {
-      try {
-        const parsed: DayScheduleItem[] = JSON.parse(scheduleRaw);
-        if (Array.isArray(parsed)) {
-          const dayEntry = parsed.find(
-            (s) => s.day && s.day.toLowerCase() === dayOfWeek.toLowerCase()
-          );
-          if (dayEntry && Array.isArray(dayEntry.slots) && dayEntry.slots.length > 0) {
-            rawSlots = dayEntry.slots.filter((sl) => sl.startTime && sl.endTime);
-          }
-        }
-      } catch {
-        // Non-JSON text schedule -> single Regular Consultation slot
-      }
+    const ranges = scheduledRanges(doctor?.consultationHours, org?.workingHours, dayOfWeek);
+    const orgClosed = org && isDayClosed(dayOfWeek, org.workingHours, org.weeklyOff).isClosed;
+    const inactive =
+      (doctor?.status && doctor.status !== "ACTIVE") ||
+      (org?.status && org.status !== "ACTIVE") ||
+      (doctor?.approvalStatus && doctor.approvalStatus !== "APPROVED");
+    if (!ranges.length || orgClosed || inactive) {
+      return { dateKey, dayOfWeek, isOpen: false, closedReason: "No valid consultation schedule", slots: [] };
     }
-
-    if (rawSlots.length === 0) {
-      rawSlots = [{ startTime: "", endTime: "", maxPatients: null }];
-    }
-
-    const counters = await SlotCounter.find({
-      doctorId: doctor._id,
-      dateKey,
+    const scope = { doctorId: doctor._id, dateKey };
+    const counters = await SlotCounter.find(scope).lean();
+    const rows = (
+      await Appointment.find({
+        doctorId: doctor._id,
+        appointmentDate: buildDateDayQueryRange(dateKey),
+        status: { $ne: "CANCELLED" },
+      })
+        .select("appointmentDate slotKey timeSlot tokenNumber scheduledStart status startedAt")
+        .sort({ tokenNumber: 1 })
+        .lean()
+    ).filter((a) => normalizeDateKey(a.appointmentDate) === dateKey);
+    const holds = await AppointmentHold.find({
+      ...scope,
+      expiresAt: { $gt: new Date() },
+      ...(params.ignoreHold ? { _id: { $ne: params.ignoreHold } } : {}),
     }).lean();
-
-    const counterMap = new Map<string, any>();
-    for (const c of counters) {
-      counterMap.set(c.slotKey, c);
-    }
-
-    const nowParts = istNow();
-    const slots: ResolvedSlotOption[] = rawSlots.map((sl) => {
-      const slotKey = buildSlotKey(sl.startTime, sl.endTime);
-      const displayLabel = buildSlotDisplayLabel(sl.startTime, sl.endTime);
-      const maxCap =
-        typeof sl.maxPatients === "number" && sl.maxPatients > 0 ? Math.floor(sl.maxPatients) : null;
-      const counter = counterMap.get(slotKey);
-      const bookedCount = Math.max(0, Number(counter?.activeCount || 0));
-      const remainingSeats = maxCap !== null ? Math.max(0, maxCap - bookedCount) : null;
-      const isFull = maxCap !== null ? bookedCount >= maxCap : false;
-
+    const now = istNow();
+    const today = now.dateKey === dateKey;
+    const unknownSession = rows.some(
+      (a) =>
+        !ranges.some(
+          (r) => buildSlotKey(r.startTime, r.endTime) === (a.slotKey || inferSlotKeyFromLabel(a.timeSlot))
+        )
+    );
+    const slots = ranges.map((range) => {
+      const { startTime, endTime } = range;
+      const slotKey = buildSlotKey(startTime, endTime);
+      const counter = counters.find((c) => c.slotKey === slotKey);
+      const visits = rows.filter((a) => (a.slotKey || inferSlotKeyFromLabel(a.timeSlot)) === slotKey);
+      const reservations = holds.filter((h) => h.slotKey === slotKey);
+      const grid = windows(range);
+      const maxPatients = Math.min(range.maxPatients ?? grid.length, grid.length);
+      const reserved = new Set([...visits.map((a) => a.scheduledStart), ...reservations.map((h) => h.start)]);
+      // Old tickets have just a session. Reserve one window for each, without changing their receipt.
+      for (let i = visits.filter((v) => !v.scheduledStart).length; i > 0; i--) {
+        const start = grid.find((t) => !reserved.has(t));
+        if (start) reserved.add(start);
+      }
+      const bookedCount = visits.length;
+      const isPast = dateKey < now.dateKey || (today && now.minute >= minute(endTime));
+      const remaining = Math.max(0, maxPatients - bookedCount - reservations.length);
+      const currentServingToken = counter?.currentServingToken || 0;
+      const unfinished = visits.filter((v) => v.status === "PENDING" || v.status === "CONFIRMED");
+      const running = unfinished.find((a) => a.tokenNumber === currentServingToken);
+      const elapsed = running?.startedAt
+        ? Math.max(0, Math.floor((Date.now() - running.startedAt.getTime()) / 60000))
+        : 0;
+      const pendingMinutes = unfinished.length * VISIT_MINUTES - Math.min(elapsed, VISIT_MINUTES - 1);
+      const delay = counter?.resumeAt
+        ? Math.max(0, Math.ceil((counter.resumeAt.getTime() - Date.now()) / 60000))
+        : 0;
+      const earliest = Math.max(minute(startTime), now.minute + delay);
+      const overtime = today && earliest + pendingMinutes + VISIT_MINUTES > minute(endTime);
+      const conflict =
+        unknownSession || visits.some((v) => v.scheduledStart && !grid.includes(v.scheduledStart));
+      // On today's schedule, never offer a clock time earlier than the live backlog
+      // ahead of it (e.g., when a doctor is delayed or running behind schedule).
+      const isReachableToday = (t: string) => {
+        if (!today) return true;
+        const cand = minute(t);
+        if (cand < earliest) return false;
+        const runningFreeAt =
+          running && running.scheduledStart && running.scheduledStart !== t
+            ? now.minute + delay + Math.max(1, VISIT_MINUTES - elapsed)
+            : earliest;
+        const aheadCount = unfinished.filter(
+          (v) =>
+            v.tokenNumber !== currentServingToken &&
+            v.scheduledStart &&
+            minute(v.scheduledStart) < cand
+        ).length;
+        return Math.max(earliest, runningFreeAt) + aheadCount * VISIT_MINUTES <= cand;
+      };
+      const times = grid.filter(
+        (t) => !reserved.has(t) && !isPast && isReachableToday(t)
+      );
+      const remainingSeats =
+        conflict || overtime || counter?.paused
+          ? 0
+          : Math.min(
+              remaining,
+              times.length,
+              today
+                ? Math.max(
+                    0,
+                    Math.floor((minute(endTime) - earliest - pendingMinutes) / VISIT_MINUTES) -
+                      reservations.length
+                  )
+                : times.length
+            );
       return {
         slotKey,
-        startTime: sl.startTime || "",
-        endTime: sl.endTime || "",
-        displayLabel,
-        maxPatients: maxCap,
+        startTime,
+        endTime,
+        displayLabel: buildSlotDisplayLabel(startTime, endTime),
+        maxPatients,
         bookedCount,
         remainingSeats,
-        isFull,
-        isPast: hasSlotEnded(dateKey, sl.startTime, sl.endTime, nowParts),
-        currentServingToken: Number(counter?.currentServingToken || 0),
-        lastTokenNumber: Number(counter?.lastTokenNumber || 0),
+        isFull: remainingSeats === 0,
+        isPast,
+        currentServingToken,
+        lastTokenNumber: counter?.lastTokenNumber || 0,
+        availableStarts: remainingSeats ? times : [],
+        conflict,
+        paused: counter?.paused,
+        resumeAt: counter?.resumeAt,
       };
     });
-
-    return {
-      dateKey,
-      dayOfWeek,
-      isOpen: true,
-      slots,
-    };
+    return { dateKey, dayOfWeek, isOpen: true, slots };
   }
 
   /**
@@ -353,9 +433,16 @@ export class AppointmentBookingService {
       if (exact) return exact;
     }
 
+    // Never downgrade a stale session range to its first clock time.
+    if (/\d\s*(?:am|pm)?\s*[-–—]\s*\d/i.test(req)) return null;
+
     // 2. If only 1 slot exists and user gave generic label or blank
     if (slots.length === 1) {
-      if (!req || reqLower === "regular consultation" || /(morning|afternoon|evening|any|first)/i.test(reqLower)) {
+      if (
+        !req ||
+        reqLower === "regular consultation" ||
+        /(morning|afternoon|evening|any|first)/i.test(reqLower)
+      ) {
         return slots[0] || null;
       }
     }
@@ -404,16 +491,121 @@ export class AppointmentBookingService {
     return null;
   }
 
-  /**
-   * Unified, atomic appointment booking path shared by Website Form, Public Chatbot,
-   * Hospital Chatbot, and Doctor/Hospital Admin portals. Zero overbooking loophole.
-   */
-  public static async bookAppointment(
-    input: BookAppointmentInput
+  /** A review is a short lease, not a booking. The same conversation can hold one time. */
+  public static async reserveReview(input: {
+    doctorId: string;
+    date: string;
+    slotKey: string;
+    owner: string;
+    key: string;
+    preferred?: string;
+    exact?: boolean;
+    ip?: string;
+    phone?: string;
+  }) {
+    const held = await appointmentWrite(input.doctorId, async () => {
+      const doctor = await Doctor.findById(input.doctorId).lean();
+      if (!doctor) return null;
+      const org = doctor.organizationId
+        ? await resolveOrganizationByIdOrSlug(doctor.organizationId, { lean: true })
+        : null;
+      const now = new Date();
+      await AppointmentHold.deleteMany({
+        $or: [{ owner: input.owner }, { doctorId: doctor._id, expiresAt: { $lte: now } }],
+      });
+      const digits = (input.phone || "").replace(/\D/g, "").slice(-10);
+      const phoneKey =
+        digits.length === 10
+          ? createHash("sha256").update(`hold-phone:${String(doctor._id)}:${digits}`).digest("hex").slice(0, 32)
+          : undefined;
+      if (phoneKey) {
+        const phoneActive = await AppointmentHold.exists({
+          doctorId: doctor._id,
+          phoneKey,
+          owner: { $ne: input.owner },
+          expiresAt: { $gt: now },
+        });
+        if (phoneActive) {
+          throw createApiError(
+            "You already have a time slot on hold for this doctor. Please complete or cancel that hold first.",
+            429,
+            "HOLD_PHONE_LIMIT"
+          );
+        }
+      }
+      if (input.ip) {
+        const ipHolds = await AppointmentHold.countDocuments({
+          ip: input.ip,
+          owner: { $ne: input.owner },
+          expiresAt: { $gt: now },
+        });
+        if (ipHolds >= 3) {
+          throw createApiError(
+            "Too many active slot holds from your network. Please finish your current booking or wait 2 minutes.",
+            429,
+            "HOLD_LIMIT_EXCEEDED"
+          );
+        }
+      }
+      if (
+        !validateAppointmentBookingDate(
+          input.date,
+          doctor.consultationHours || org?.workingHours,
+          doctor.weeklyOff || org?.weeklyOff,
+          doctor.doctorName
+        ).isValid ||
+        (input.exact && (doctor.isFormBookingEnabled === false || org?.isFormBookingEnabled === false))
+      )
+        return null;
+      const day = await this.resolveDoctorSlotsForDate({ doctor, org, dateInput: input.date });
+      const slot = day.slots.find((s) => s.slotKey === input.slotKey || s.displayLabel === input.slotKey);
+      const starts = slot?.availableStarts || [];
+      const wanted = input.preferred;
+      const start =
+        wanted && starts.includes(wanted)
+          ? wanted
+          : input.exact
+            ? undefined
+            : wanted
+              ? (starts.find((s) => s >= wanted) ?? starts.at(-1))
+              : starts[0];
+      if (!start || !slot) return null;
+      await AppointmentHold.create({
+        _id: input.key,
+        owner: input.owner,
+        ip: input.ip || undefined,
+        phoneKey,
+        doctorId: doctor._id,
+        dateKey: day.dateKey,
+        slotKey: slot.slotKey,
+        start,
+        expiresAt: new Date(Date.now() + HOLD_MS),
+      });
+      return start;
+    });
+    if (held) setTimeout(() => changed(input.doctorId), HOLD_MS).unref();
+    return held;
+  }
+
+  public static async bookAppointment(input: BookAppointmentInput): Promise<BookAppointmentResult> {
+    return this.saveBooking(input, false);
+  }
+
+  private static async saveBooking(
+    input: BookAppointmentInput,
+    locked: boolean
   ): Promise<BookAppointmentResult> {
     const chatbot = input.source === "AI_CHATBOT";
-    const reviewError = () => createApiError("Please review the doctor and reason for this appointment again.", 409, "CHATBOT_REVIEW_REQUIRED");
-    if (chatbot && (!input.doctorId || !input.reviewedDoctor || !/^[a-f0-9]{24}$/i.test(input.chatbotBookingKey || ""))) {
+    const reviewError = () =>
+      createApiError(
+        "Please review the doctor and reason for this appointment again.",
+        409,
+        "CHATBOT_REVIEW_REQUIRED"
+      );
+    if (
+      chatbot &&
+      (!input.doctorId || !input.reviewedDoctor || !/^[a-f0-9]{24}$/i.test(input.chatbotBookingKey || ""))
+    ) {
       throw reviewError();
     }
     let targetDoctorId = input.doctorId ? String(input.doctorId).trim() : "";
@@ -425,7 +617,11 @@ export class AppointmentBookingService {
         throw createApiError("Hospital / Clinic not found.", 404, "ORGANIZATION_NOT_FOUND");
       }
       if (orgDoc.status !== "ACTIVE") {
-        throw createApiError("This hospital is currently inactive and cannot accept appointments.", 403, "ORGANIZATION_INACTIVE");
+        throw createApiError(
+          "This hospital is currently inactive and cannot accept appointments.",
+          403,
+          "ORGANIZATION_INACTIVE"
+        );
       }
     }
 
@@ -457,23 +653,47 @@ export class AppointmentBookingService {
     if (chatbot) {
       const reason = storedReason(input.notes, input.reasonDepartments);
       const orgId = String(orgDoc?._id || "");
-      if (!reason || !targetDoctorId || String(doctor._id) !== targetDoctorId ||
-          String(input.organizationId || "") !== orgId || String(doctor.organizationId || "") !== orgId ||
-          doctor.approvalStatus !== "APPROVED" || doctor.doctorName !== input.reviewedDoctor?.name ||
-          doctor.specialization !== input.reviewedDoctor?.specialization ||
-          [doctor, orgDoc].some(entity => entity?.isWebsiteChatbotEnabled === false || entity?.isChatbotBookingEnabled === false) ||
-          (await fitReason(reason, doctor, orgId || undefined)).rest.length) {
+      if (
+        !reason ||
+        !targetDoctorId ||
+        String(doctor._id) !== targetDoctorId ||
+        String(input.organizationId || "") !== orgId ||
+        String(doctor.organizationId || "") !== orgId ||
+        doctor.approvalStatus !== "APPROVED" ||
+        doctor.doctorName !== input.reviewedDoctor?.name ||
+        doctor.specialization !== input.reviewedDoctor?.specialization ||
+        [doctor, orgDoc].some(
+          (entity) => entity?.isWebsiteChatbotEnabled === false || entity?.isChatbotBookingEnabled === false
+        ) ||
+        (await fitReason(reason, doctor, orgId || undefined)).rest.length
+      ) {
         throw reviewError();
       }
     }
 
+    if (!locked)
+      return appointmentWrite(String(doctor._id), () =>
+        this.saveBooking({ ...input, doctorId: String(doctor._id) }, true)
+      );
+
     if (doctor.organizationId && !orgDoc) {
       orgDoc = await resolveOrganizationByIdOrSlug(doctor.organizationId);
       if (orgDoc && orgDoc.status !== "ACTIVE") {
-        throw createApiError("Parent hospital is currently inactive and cannot accept appointments.", 403, "ORGANIZATION_INACTIVE");
+        throw createApiError(
+          "Parent hospital is currently inactive and cannot accept appointments.",
+          403,
+          "ORGANIZATION_INACTIVE"
+        );
       }
     }
 
+    if (
+      String(doctor.organizationId || "") !== String(orgDoc?._id || "") ||
+      doctor.approvalStatus !== "APPROVED"
+    )
+      throw createApiError("Doctor is not available at this clinic", 403, "DOCTOR_UNAVAILABLE");
+    if (input.source === "WEBSITE_FORM" && [doctor, orgDoc].some((d) => d?.isFormBookingEnabled === false))
+      throw createApiError("Booking disabled", 403, "FORM_BOOKING_DISABLED");
     const finalOrgId = doctor.organizationId ? doctor.organizationId : null;
     const scheduleRaw = doctor.consultationHours || orgDoc?.workingHours;
     const weeklyOffRaw = doctor.weeklyOff || orgDoc?.weeklyOff;
@@ -502,7 +722,56 @@ export class AppointmentBookingService {
       doctor,
       org: orgDoc,
       dateInput: dateKey,
+      ignoreHold: input.chatbotBookingKey || input.formHold,
     });
+
+    // A lost HTTP response can trigger a retry after the lease has been consumed.
+    // A fresh lease or a changed patient/time must never replay someone else's receipt.
+    const formId =
+      input.formHold && input.source === "WEBSITE_FORM"
+        ? new mongoose.Types.ObjectId(
+            createHash("sha256")
+              .update(
+                JSON.stringify([
+                  "form",
+                  input.formHold,
+                  String(doctor._id),
+                  dateKey,
+                  input.timeSlot,
+                  input.scheduledStart,
+                  input.patientName,
+                  input.patientAge,
+                  input.patientPhone,
+                  input.patientEmail,
+                  input.notes,
+                ])
+              )
+              .digest("hex")
+              .slice(0, 24)
+          )
+        : undefined;
+    if (formId) {
+      const previous = await Appointment.findOne({
+        _id: formId,
+        doctorId: doctor._id,
+        source: "WEBSITE_FORM",
+      });
+      if (previous && previous.status !== "CANCELLED") {
+        const slot = daySlotsResult.slots.find((s) => s.slotKey === previous.slotKey);
+        return {
+          appointment: previous,
+          appointmentId: previous.appointmentId,
+          tokenNumber: previous.tokenNumber!,
+          dateKey,
+          timeSlot: previous.timeSlot,
+          slotKey: previous.slotKey!,
+          scheduledTime: previous.scheduledTime!,
+          maxPatients: slot?.maxPatients ?? 0,
+          bookedCount: slot?.bookedCount ?? 0,
+          remainingSeats: slot?.remainingSeats ?? 0,
+        };
+      }
+    }
 
     if (!daySlotsResult.isOpen || daySlotsResult.slots.length === 0) {
       throw createApiError(
@@ -512,28 +781,33 @@ export class AppointmentBookingService {
       );
     }
 
-    // Reception may still register a walk-in for a session that just ended; online booking may not.
-    const online = !input.source || input.source === "WEBSITE_FORM" || chatbot;
-    const matchedSlot = this.matchRequestedSlot(online ? daySlotsResult.slots.filter((s) => !s.isPast) : daySlotsResult.slots, input.timeSlot);
+    const matchedSlot = this.matchRequestedSlot(
+      daySlotsResult.slots.filter((s) => !s.isPast),
+      input.timeSlot
+    );
     const endedSlot = matchedSlot ? null : this.matchRequestedSlot(daySlotsResult.slots, input.timeSlot);
-    if (online && endedSlot?.isPast) {
+    if (endedSlot?.isPast) {
       const later = daySlotsResult.slots.filter((s) => !s.isFull && !s.isPast);
       throw createApiError(
-        `The ${endedSlot.displayLabel} slot has already ended today. ` + (later.length
-          ? `Available slots: ${later.map((s) => s.displayLabel).join(", ")}.`
-          : "Please choose another date."),
+        `The ${endedSlot.displayLabel} slot has already ended today. ` +
+          (later.length
+            ? `Available slots: ${later.map((s) => s.displayLabel).join(", ")}.`
+            : "Please choose another date."),
         400,
         "SLOT_ENDED",
         { availableSlots: later }
       );
     }
-    if (!matchedSlot || (input.source === "AI_CHATBOT" && input.chatbotBookingKey && matchedSlot.displayLabel !== input.timeSlot)) {
+    if (
+      !matchedSlot ||
+      (input.source === "AI_CHATBOT" &&
+        input.chatbotBookingKey &&
+        matchedSlot.displayLabel !== input.timeSlot)
+    ) {
       const openOptionsText = daySlotsResult.slots
-        .filter((s) => !s.isFull && !(online && s.isPast))
+        .filter((s) => !s.isFull && !s.isPast)
         .map((s) =>
-          s.maxPatients !== null
-            ? `${s.displayLabel} (${s.remainingSeats} left)`
-            : s.displayLabel
+          s.maxPatients !== null ? `${s.displayLabel} (${s.remainingSeats} left)` : s.displayLabel
         )
         .join(", ");
       throw createApiError(
@@ -546,117 +820,139 @@ export class AppointmentBookingService {
       );
     }
 
-    // Step A: Ensure SlotCounter unique index exists & row is upserted idempotently
-    await ensureSlotCounterIndex();
-    try {
-      await SlotCounter.updateOne(
-        {
-          doctorId: doctor._id,
-          dateKey,
-          slotKey: matchedSlot.slotKey,
-        },
-        {
-          $setOnInsert: {
-            doctorId: doctor._id,
-            organizationId: finalOrgId,
-            dateKey,
-            slotKey: matchedSlot.slotKey,
-            slotLabel: matchedSlot.displayLabel,
-            activeCount: 0,
-            lastTokenNumber: 0,
-            currentServingToken: 0,
-          },
-        },
-        { upsert: true }
-      );
-    } catch (err: any) {
-      if (err?.code !== 11000) throw err;
+    if (input.replaceId && chatbot) {
+      const prior = await Appointment.findOne({
+        _id: input.replaceId,
+        doctorId: doctor._id,
+        status: { $in: ["PENDING", "CONFIRMED"] },
+      });
+      if (
+        !prior ||
+        prior.patientName.trim().toLowerCase().split(/\s+/)[0] !==
+          input.patientName.trim().toLowerCase().split(/\s+/)[0] ||
+        prior.patientPhone.replace(/\D/g, "").slice(-10) !==
+          input.patientPhone.replace(/\D/g, "").slice(-10) ||
+        prior.patientAge !== input.patientAge ||
+        prior.startedAt
+      )
+        throw reviewError();
+      await this.removeSeat(prior, "PATIENT", false);
+      if (prior.slotKey === matchedSlot.slotKey && normalizeDateKey(prior.appointmentDate) === dateKey)
+        matchedSlot.bookedCount--;
     }
-
-    // Step B: Atomic seat claim & token issuance — guards activeCount < maxPatients under single-doc lock
-    const maxCap =
-      typeof matchedSlot.maxPatients === "number" && matchedSlot.maxPatients > 0
-        ? matchedSlot.maxPatients
-        : null;
-
-    const claimFilter: Record<string, any> = {
-      doctorId: doctor._id,
-      dateKey,
-      slotKey: matchedSlot.slotKey,
-    };
-    if (maxCap !== null) {
-      claimFilter.activeCount = { $lt: maxCap };
+    const available = matchedSlot.availableStarts || [];
+    const requestedTime = input.timeSlot?.trim() || "";
+    const parsedTime = parseTimeToMinutes(requestedTime);
+    const specific = parsedTime !== null && !/[-–—]/.test(requestedTime) ? clock(parsedTime) : undefined;
+    if (specific && input.scheduledStart && input.scheduledStart !== specific)
+      throw createApiError("Selected time does not match the request.", 409, "INVALID_SLOT");
+    const requested = input.scheduledStart ?? specific;
+    if (input.formHold && (!input.scheduledStart || input.source !== "WEBSITE_FORM"))
+      throw createApiError("Invalid reservation", 409, "INVALID_SLOT");
+    if ((chatbot && input.scheduledStart) || input.formHold) {
+      const hold = await AppointmentHold.findOne({
+        _id: input.chatbotBookingKey || input.formHold,
+        doctorId: doctor._id,
+        dateKey,
+        slotKey: matchedSlot.slotKey,
+        start: input.scheduledStart,
+        expiresAt: { $gt: new Date() },
+      });
+      if (!hold)
+        throw createApiError(
+          "Your 2-minute hold expired. Please choose an available time again.",
+          409,
+          "INVALID_SLOT"
+        );
+      await AppointmentHold.deleteOne({ _id: hold._id });
     }
-
+    if (!available.length || matchedSlot.isFull) {
+      throw createApiError("This session is full. Please choose a different time.", 409, "SLOT_FULL", {
+        availableSlots: daySlotsResult.slots,
+      });
+    }
+    const scheduledStart = requested ?? available[0]!;
+    if (!available.includes(scheduledStart))
+      throw createApiError("This time is unavailable. Please choose another time.", 409, "INVALID_SLOT", {
+        availableSlots: daySlotsResult.slots,
+      });
+    const scheduledTime = labelForStart(scheduledStart);
+    const maxCap = matchedSlot.maxPatients!;
+    const counterFilter = { doctorId: doctor._id, dateKey, slotKey: matchedSlot.slotKey };
     const claimedSlot = await SlotCounter.findOneAndUpdate(
-      claimFilter,
+      counterFilter,
       {
-        $inc: { activeCount: 1, lastTokenNumber: 1 },
-        $set: { slotLabel: matchedSlot.displayLabel, organizationId: finalOrgId },
+        $set: {
+          activeCount: matchedSlot.bookedCount + 1,
+          slotLabel: matchedSlot.displayLabel,
+          organizationId: finalOrgId,
+        },
+        $inc: { lastTokenNumber: 1 },
       },
-      { new: true }
+      { upsert: true, new: true }
     );
-
-    if (!claimedSlot) {
-      // Refresh slots to show remaining open alternatives on the same day
-      const refreshed = await this.resolveDoctorSlotsForDate({ doctor, org: orgDoc, dateInput: dateKey });
-      const openAlt = refreshed.slots.filter((s) => !s.isFull && !(online && s.isPast));
-      const altText =
-        openAlt.length > 0
-          ? ` Available slots on ${dateKey}: ${openAlt
-              .map((s) => (s.maxPatients !== null ? `${s.displayLabel} (${s.remainingSeats} left)` : s.displayLabel))
-              .join(", ")}.`
-          : " Please choose another open date.";
-      throw createApiError(
-        `Slot "${matchedSlot.displayLabel}" on ${dateKey} for Dr. ${doctor.doctorName} is FULL (capacity ${maxCap}/${maxCap}).${altText}`,
-        409,
-        "SLOT_FULL",
-        { availableSlots: openAlt }
-      );
-    }
-
     const tokenNumber = claimedSlot.lastTokenNumber;
     const bookedCount = claimedSlot.activeCount;
-    const remainingSeats = maxCap !== null ? Math.max(0, maxCap - bookedCount) : null;
+    const remainingSeats = Math.max(0, matchedSlot.remainingSeats! - 1);
 
-    try {
+    {
       const dateParts = dateKey.split("-").map((n) => parseInt(n, 10));
       const normalizedApptDate = new Date(
         Date.UTC(dateParts[0] || 2026, (dateParts[1] || 1) - 1, dateParts[2] || 1)
       );
 
       const notes = input.notes.trim() + (input.patientAgeText ? ` (Age: ${input.patientAgeText})` : "");
-      const visitKey = chatbot ? createHash("sha256").update(JSON.stringify([
-        String(doctor._id), dateKey, matchedSlot.slotKey, input.patientPhone.replace(/\D/g, "").slice(-10),
-        input.patientName.trim().toLowerCase().replace(/\s+/g, " "),
-      ])).digest("hex") : undefined;
-      const createWithId = (appointmentId: string) => Appointment.create({
-        ...(input.source === "AI_CHATBOT" && input.chatbotBookingKey
-          ? { _id: new mongoose.Types.ObjectId(input.chatbotBookingKey) }
-          : {}),
-        appointmentId,
-        doctorId: doctor._id,
-        organizationId: finalOrgId,
-        patientName: input.patientName.trim(),
-        patientAge: input.patientAge,
-        patientPhone: input.patientPhone.trim(),
-        patientEmail: input.patientEmail?.trim() || undefined,
-        appointmentDate: normalizedApptDate,
-        timeSlot: matchedSlot.displayLabel,
-        slotKey: matchedSlot.slotKey,
-        tokenNumber,
-        notes,
-        source: input.source || "WEBSITE_FORM",
-        status: "PENDING",
-        visitKey,
-      });
+      const effectiveSource = input.source || "WEBSITE_FORM";
+      const isPublicSelfBooking = effectiveSource === "AI_CHATBOT" || effectiveSource === "WEBSITE_FORM";
+      const isDesk = effectiveSource === "SLUG_ADMIN" || effectiveSource === "WALK_IN";
+      const visitKey = isPublicSelfBooking
+        ? createHash("sha256")
+            .update(
+              JSON.stringify([
+                String(doctor._id),
+                dateKey,
+                matchedSlot.slotKey,
+                input.patientPhone.replace(/\D/g, "").slice(-10),
+                input.patientName.trim().toLowerCase().replace(/\s+/g, " "),
+              ])
+            )
+            .digest("hex")
+        : undefined;
+      const createWithId = (appointmentId: string) =>
+        Appointment.create({
+          ...(formId ? { _id: formId } : {}),
+          ...(input.source === "AI_CHATBOT" && input.chatbotBookingKey
+            ? { _id: new mongoose.Types.ObjectId(input.chatbotBookingKey) }
+            : {}),
+          appointmentId,
+          doctorId: doctor._id,
+          organizationId: finalOrgId,
+          patientName: input.patientName.trim(),
+          patientAge: input.patientAge,
+          patientPhone: input.patientPhone.trim(),
+          patientEmail: input.patientEmail?.trim() || undefined,
+          appointmentDate: normalizedApptDate,
+          timeSlot: matchedSlot.displayLabel,
+          scheduledTime,
+          scheduledStart,
+          slotKey: matchedSlot.slotKey,
+          tokenNumber,
+          notes,
+          source: effectiveSource,
+          status: isDesk ? "CONFIRMED" : "PENDING",
+          visitKey,
+        });
       let appointment: IAppointment | undefined;
       for (let attempt = 0; !appointment; attempt++) {
         try {
           appointment = await createWithId(generateAppointmentId());
         } catch (error: any) {
           if (error?.code === 11000 && error.keyPattern?.visitKey) {
-            throw createApiError("This patient already has an appointment for this visit.", 409, "DUPLICATE_VISIT");
+            throw createApiError(
+              "This patient already has an appointment for this visit.",
+              409,
+              "DUPLICATE_VISIT"
+            );
           }
           // Another appointment already has this random ID: draw a new one.
           if (error?.code !== 11000 || !error.keyPattern?.appointmentId || attempt >= 4) throw error;
@@ -665,6 +961,7 @@ export class AppointmentBookingService {
 
       return {
         appointment,
+        scheduledTime,
         appointmentId: appointment.appointmentId,
         tokenNumber,
         slotKey: matchedSlot.slotKey,
@@ -674,85 +971,138 @@ export class AppointmentBookingService {
         bookedCount,
         remainingSeats,
       };
-    } catch (createErr) {
-      // Compensating release if creation unexpectedly failed after seat claim
-      await SlotCounter.updateOne(
-        {
-          doctorId: doctor._id,
-          dateKey,
-          slotKey: matchedSlot.slotKey,
-          activeCount: { $gt: 0 },
-        },
-        { $inc: { activeCount: -1 } }
-      ).catch(() => {});
-      throw createErr;
     }
   }
 
   /**
    * Releases slot capacity atomically when an appointment is cancelled (never mutates other tickets' numbers).
    */
-  public static async releaseSlotOnCancellation(
-    appointment: IAppointment,
-    cancelledByRole: string
-  ): Promise<boolean> {
-    const dateKey = normalizeDateKey(appointment.appointmentDate);
-    const slotKey = appointment.slotKey || inferSlotKeyFromLabel(appointment.timeSlot);
-
-    // Two simultaneous cancellations must release the seat only once.
-    const cancelledAt = new Date();
-    const cancelled = await Appointment.updateOne(
-      { _id: appointment._id, status: { $ne: "CANCELLED" } },
-      { $set: { status: "CANCELLED", cancelledByRole, cancelledAt } }
+  public static async releaseSlotOnCancellation(appointment: IAppointment, role: string): Promise<boolean> {
+    const result = await appointmentWrite(String(appointment.doctorId), async () =>
+      this.removeSeat(appointment, role, false)
     );
-    appointment.status = "CANCELLED";
-    appointment.cancelledByRole = cancelledByRole;
-    appointment.cancelledAt = cancelledAt;
-    if (!cancelled.modifiedCount) return false;
+    if (result) appointment.status = "CANCELLED";
+    return result;
+  }
 
-    await SlotCounter.updateOne(
-      {
-        doctorId: appointment.doctorId,
-        dateKey,
-        slotKey,
-        activeCount: { $gt: 0 },
-      },
-      { $inc: { activeCount: -1 } }
-    );
-
-    // If cancelled token happened to be currentServingToken, advance live token pointer cleanly
-    if (appointment.tokenNumber) {
-      const counter = await SlotCounter.findOne({
-        doctorId: appointment.doctorId,
-        dateKey,
-        slotKey,
-      }).lean();
-      if (counter && counter.currentServingToken === appointment.tokenNumber) {
-        const nextWaiting = await Appointment.findOne({
-          doctorId: appointment.doctorId,
-          slotKey,
-          appointmentDate: buildDateDayQueryRange(dateKey),
-          status: { $in: ["PENDING", "CONFIRMED"] },
-          tokenNumber: { $gt: appointment.tokenNumber },
-        })
-          .sort({ tokenNumber: 1 })
-          .select("tokenNumber appointmentDate")
-          .lean();
-
-        await SlotCounter.updateOne(
-          { _id: counter._id },
-          { $set: { currentServingToken: nextWaiting?.tokenNumber || 0 } }
-        );
-      }
+  /** All removal paths use the same scoped transition; never decrement an already released seat. */
+  private static async removeSeat(appointment: IAppointment, role: string, deleting: boolean) {
+    const row = await Appointment.findOne({ _id: appointment._id, doctorId: appointment.doctorId });
+    if (!row) return false;
+    const open = row.status === "CONFIRMED" || row.status === "PENDING";
+    if (!deleting && !open) {
+      if (row.status === "CANCELLED") return false;
+      throw createApiError("Visit already finished", 409, "VISIT_FINISHED");
+    }
+    if (deleting) await row.deleteOne();
+    else {
+      row.status = "CANCELLED";
+      row.cancelledByRole = role;
+      row.cancelledAt = new Date();
+      await row.save();
+    }
+    if (open || (deleting && row.status !== "CANCELLED")) {
+      const key = {
+        doctorId: row.doctorId,
+        dateKey: normalizeDateKey(row.appointmentDate),
+        slotKey: row.slotKey || inferSlotKeyFromLabel(row.timeSlot),
+      };
+      await SlotCounter.updateOne({ ...key, activeCount: { $gt: 0 } }, { $inc: { activeCount: -1 } });
+      await this.syncQueueAfterManualStatusFinish(row);
     }
     return true;
   }
 
-  /**
-   * Computes live OPD queue metrics for a specific appointment (Patient tracking + Chatbot status check).
-   */
+  public static async deleteVisit(appointment: IAppointment, role: string) {
+    return appointmentWrite(String(appointment.doctorId), () => this.removeSeat(appointment, role, true));
+  }
+
+  public static async updateVisit(
+    appointment: IAppointment,
+    status: IAppointment["status"] | "CHECKED_IN",
+    role: string
+  ) {
+    return appointmentWrite(String(appointment.doctorId), async () => {
+      const row = await Appointment.findOne({ _id: appointment._id, doctorId: appointment.doctorId });
+      if (!row) throw createApiError("Appointment not found", 404, "NOT_FOUND");
+      const isReAdmitFromNoShow =
+        row.status === "PATIENT_NOT_COME" &&
+        (status === "CHECKED_IN" || status === "PENDING" || status === "CONFIRMED");
+      if (!["PENDING", "CONFIRMED"].includes(row.status) && !isReAdmitFromNoShow)
+        throw createApiError("Visit already closed", 409, "VISIT_FINISHED");
+      if (isReAdmitFromNoShow) {
+        if (normalizeDateKey(row.appointmentDate) < istNow().dateKey) {
+          throw createApiError("Only today's or upcoming appointments can be restored.", 409, "WRONG_DAY");
+        }
+        row.finishedAt = undefined;
+      }
+      if (status === "CANCELLED") {
+        await this.removeSeat(row, role, false);
+        return Appointment.findById(row._id).orFail();
+      }
+      if (status === "CHECKED_IN") {
+        if (normalizeDateKey(row.appointmentDate) !== istNow().dateKey)
+          throw createApiError("Only today's patients can check in", 409, "WRONG_DAY");
+        if (isReAdmitFromNoShow) row.status = "CONFIRMED";
+        row.checkedInAt ||= new Date();
+      } else row.status = status;
+      const finished = row.status === "COMPLETED" || row.status === "PATIENT_NOT_COME";
+      if (finished) row.finishedAt = new Date();
+      await row.save();
+      if (finished) await this.syncQueueAfterManualStatusFinish(row);
+      return row;
+    });
+  }
+
+  // Within today's due visits, give a patient five minutes to check in.
+  // An absent patient keeps their booking and can rejoin when they arrive.
+  private static ordered<T extends { scheduledStart?: string; checkedInAt?: Date; startedAt?: Date }>(
+    rows: T[],
+    dateKey: string
+  ) {
+    const now = istNow();
+    if (dateKey !== now.dateKey) return rows;
+    const delayed: T[] = [],
+      ready: T[] = [],
+      future: T[] = [];
+    for (const row of rows) {
+      const due = minute(row.scheduledStart || "");
+      if (due > now.minute) future.push(row);
+      else if (due >= 0 && !row.startedAt && !row.checkedInAt && now.minute >= due + 5) delayed.push(row);
+      else ready.push(row);
+    }
+    if (ready.some((row) => row.checkedInAt && !row.startedAt)) {
+      return [...ready, ...delayed, ...future];
+    }
+    const earlyCheckedIn = future.filter((row) => row.checkedInAt && !row.startedAt);
+    if (!ready.length && delayed.length && earlyCheckedIn.length) {
+      const laterUnchecked = future.filter((row) => !(row.checkedInAt && !row.startedAt));
+      return [...earlyCheckedIn, ...delayed, ...laterUnchecked];
+    }
+    return rows;
+  }
+
+  private static async waiting(doctorId: unknown, dateKey: string, slotKey: string) {
+    const rows = await Appointment.find({
+      doctorId,
+      appointmentDate: buildDateDayQueryRange(dateKey),
+      status: { $in: ["PENDING", "CONFIRMED"] },
+    }).sort({ scheduledStart: 1, tokenNumber: 1 });
+    return this.ordered(
+      rows.filter(
+        (a) =>
+          normalizeDateKey(a.appointmentDate) === dateKey &&
+          (a.slotKey || inferSlotKeyFromLabel(a.timeSlot)) === slotKey
+      ),
+      dateKey
+    );
+  }
+
   public static async getAppointmentLiveQueueStatus(
-    appt: Pick<IAppointment, "doctorId" | "appointmentDate" | "timeSlot" | "slotKey" | "tokenNumber" | "status">
+    appt: Pick<
+      IAppointment,
+      "doctorId" | "appointmentDate" | "timeSlot" | "slotKey" | "tokenNumber" | "status"
+    >
   ): Promise<AppointmentLiveQueueInfo> {
     const dateKey = normalizeDateKey(appt.appointmentDate);
     const slotKey = appt.slotKey || inferSlotKeyFromLabel(appt.timeSlot);
@@ -835,29 +1185,22 @@ export class AppointmentBookingService {
       };
     }
 
-    // Count non-cancelled / non-completed appointments strictly ahead in the same slot on that day
-    const slotMatchClause =
-      slotKey === "REGULAR"
-        ? { $or: [{ slotKey: "REGULAR" }, { slotKey: { $exists: false } }, { timeSlot: slotLabel }] }
-        : { slotKey };
-
-    const candidatesAhead = await Appointment.find({
-      doctorId: appt.doctorId,
-      ...slotMatchClause,
-      appointmentDate: buildDateDayQueryRange(dateKey),
-      status: { $in: ["PENDING", "CONFIRMED"] },
-      tokenNumber: { $lt: myToken },
-    })
-      .select("tokenNumber appointmentDate")
-      .lean();
-
-    const exactAhead = candidatesAhead.filter(
-      (a) =>
-        normalizeDateKey(a.appointmentDate) === dateKey &&
-        Number(a.tokenNumber) !== currentServingToken
-    );
-
-    const patientsAhead = exactAhead.length;
+    const ordered = await this.waiting(appt.doctorId, dateKey, slotKey);
+    const waiting = ordered.filter((a) => a.tokenNumber !== currentServingToken);
+    const myIndex = waiting.findIndex((a) => a.tokenNumber === myToken);
+    if (myIndex === -1) {
+      return {
+        tokenNumber: myToken,
+        slotKey,
+        slotLabel,
+        currentServingToken,
+        patientsAhead: 0,
+        isYourTurn: false,
+        isNext: false,
+        queueMessage: "Please check with reception for your current queue position.",
+      };
+    }
+    const patientsAhead = myIndex;
     const isNext = patientsAhead === 0;
 
     let queueMessage = "";
@@ -866,14 +1209,29 @@ export class AppointmentBookingService {
         patientsAhead === 0
           ? `You are #1 in line for ${slotLabel}.`
           : `OPD queue starts soon. ${patientsAhead} patient(s) ahead of you.`;
-    } else if (myToken < currentServingToken) {
-      queueMessage = `Queue is currently at Token #${currentServingToken}. Please check with reception immediately.`;
     } else if (isNext) {
       queueMessage = `You are Next! Currently serving Token #${currentServingToken}.`;
     } else {
       queueMessage = `Currently serving Token #${currentServingToken} — ${patientsAhead} patient(s) waiting ahead of you.`;
     }
 
+    const now = istNow();
+    if (now.dateKey === dateKey && waiting[patientsAhead]?.scheduledStart) {
+      const current = ordered.find((a) => a.tokenNumber === currentServingToken);
+      const elapsed = current?.startedAt ? Math.floor((Date.now() - current.startedAt.getTime()) / 60000) : 0;
+      const delay = counter?.resumeAt
+        ? Math.max(0, Math.ceil((counter.resumeAt.getTime() - Date.now()) / 60000))
+        : 0;
+      let eta = now.minute + delay + (current ? Math.max(1, VISIT_MINUTES - elapsed) : 0);
+      for (const item of waiting) {
+        eta = Math.max(eta, minute(item.scheduledStart || ""));
+        if (item.tokenNumber === myToken) break;
+        eta += VISIT_MINUTES;
+      }
+      queueMessage +=
+        " Estimated turn: " +
+        (eta < 1440 ? formatTime24To12(clock(eta)) + " IST." : "Please contact reception.");
+    }
     return {
       tokenNumber: myToken,
       slotKey,
@@ -889,11 +1247,7 @@ export class AppointmentBookingService {
   /**
    * Builds live OPD queue state for Doctor / Hospital Admin console.
    */
-  public static async getLiveQueueSummary(params: {
-    doctorId: string;
-    dateStr?: string;
-    slotKey?: string;
-  }) {
+  public static async getLiveQueueSummary(params: { doctorId: string; dateStr?: string; slotKey?: string }) {
     const doctor = await resolveDoctorByIdOrSlug(params.doctorId, undefined, { lean: true });
     if (!doctor) {
       throw createApiError("Doctor not found.", 404, "DOCTOR_NOT_FOUND");
@@ -913,14 +1267,17 @@ export class AppointmentBookingService {
       doctorId: doctor._id,
       appointmentDate: buildDateDayQueryRange(dateKey),
     })
-      .sort({ tokenNumber: 1, createdAt: 1 })
+      .sort({ scheduledStart: 1, tokenNumber: 1, createdAt: 1 })
       .lean();
 
     const exactDayAppts = dayAppts.filter((a) => normalizeDateKey(a.appointmentDate) === dateKey);
 
     const targetSlotKey = params.slotKey
       ? params.slotKey
-      : resolvedDay.slots[0]?.slotKey || "REGULAR";
+      : resolvedDay.slots.find((s) => s.currentServingToken > 0)?.slotKey ||
+        resolvedDay.slots.find((s) => !s.isPast)?.slotKey ||
+        resolvedDay.slots[0]?.slotKey ||
+        "REGULAR";
 
     const counter = await SlotCounter.findOne({
       doctorId: doctor._id,
@@ -930,10 +1287,13 @@ export class AppointmentBookingService {
 
     const slotAppts = exactDayAppts.filter((a) => {
       const ak = a.slotKey || inferSlotKeyFromLabel(a.timeSlot);
-      return !params.slotKey ? true : ak === targetSlotKey;
+      return ak === targetSlotKey;
     });
 
-    const waitingList = slotAppts.filter((a) => a.status === "PENDING" || a.status === "CONFIRMED");
+    const waitingList = this.ordered(
+      slotAppts.filter((a) => a.status === "PENDING" || a.status === "CONFIRMED"),
+      dateKey
+    );
     const completedList = slotAppts.filter((a) => a.status === "COMPLETED");
     const cancelledList = slotAppts.filter((a) => a.status === "CANCELLED");
     const noShowList = slotAppts.filter((a) => a.status === "PATIENT_NOT_COME");
@@ -944,9 +1304,7 @@ export class AppointmentBookingService {
         ? waitingList.find((a) => Number(a.tokenNumber) === currentServingToken) || null
         : null;
 
-    const nextCandidate = waitingList.find(
-      (a) => typeof a.tokenNumber === "number" && a.tokenNumber > currentServingToken
-    ) || waitingList.find((a) => Number(a.tokenNumber) !== currentServingToken) || null;
+    const nextCandidate = waitingList.find((a) => a.tokenNumber !== currentServingToken);
 
     return {
       doctorId: doctor._id.toString(),
@@ -973,125 +1331,108 @@ export class AppointmentBookingService {
     doctorId: string;
     dateStr?: string;
     slotKey?: string;
+    operation?: "pause" | "resume" | "delay";
+    expectedToken?: number;
+    expectedNext?: number | null;
     completeCurrent?: boolean;
     actor?: { userId?: string; email?: string; role?: string };
   }) {
-    const summaryBefore = await this.getLiveQueueSummary({
-      doctorId: params.doctorId,
-      dateStr: params.dateStr,
-      slotKey: params.slotKey,
-    });
-
-    const { doctorId: resolvedDoctorId, dateKey, activeSlotKey, currentServingToken } = summaryBefore;
-    const doctorObjId = new mongoose.Types.ObjectId(resolvedDoctorId);
-
-    // 1. Mark previously serving token as COMPLETED if still open and completeCurrent !== false
-    if (currentServingToken > 0 && params.completeCurrent !== false) {
-      const currentAppt = await Appointment.findOne({
-        doctorId: doctorObjId,
-        appointmentDate: buildDateDayQueryRange(dateKey),
-        status: { $in: ["PENDING", "CONFIRMED"] },
-        tokenNumber: currentServingToken,
-      });
-      if (currentAppt && normalizeDateKey(currentAppt.appointmentDate) === dateKey) {
-        currentAppt.status = "COMPLETED";
-        await currentAppt.save();
-      }
-    }
-
-    // 2. Pick next waiting token (strictly skipping CANCELLED / COMPLETED / PATIENT_NOT_COME)
-    const dayAppts = await Appointment.find({
-      doctorId: doctorObjId,
-      appointmentDate: buildDateDayQueryRange(dateKey),
-      status: { $in: ["PENDING", "CONFIRMED"] },
-      ...(params.slotKey ? { slotKey: activeSlotKey } : {}),
-    })
-      .sort({ tokenNumber: 1, createdAt: 1 })
-      .lean();
-
-    const exactDayWaiting = dayAppts.filter((a) => normalizeDateKey(a.appointmentDate) === dateKey);
-    const nextAppt =
-      exactDayWaiting.find((a) => typeof a.tokenNumber === "number" && a.tokenNumber > currentServingToken) ||
-      exactDayWaiting[0] ||
-      null;
-
-    const nextServingToken = nextAppt?.tokenNumber || 0;
-    const resolvedSlotKey = nextAppt?.slotKey || activeSlotKey;
-
-    await SlotCounter.findOneAndUpdate(
-      {
-        doctorId: doctorObjId,
-        dateKey,
-        slotKey: resolvedSlotKey,
-      },
-      {
-        $set: { currentServingToken: nextServingToken },
-        $setOnInsert: {
-          doctorId: doctorObjId,
-          dateKey,
-          slotKey: resolvedSlotKey,
-          slotLabel: nextAppt?.timeSlot || "Regular Consultation",
-          activeCount: 0,
-          lastTokenNumber: nextServingToken,
-        },
-      },
-      { upsert: true }
-    );
-
-    if (params.actor?.userId) {
-      await logAuditEvent({
-        userId: params.actor.userId,
-        userEmail: params.actor.email || "",
-        userRole: (params.actor.role as any) || "ONLY_DOCTOR",
-        action: "OPD_QUEUE_NEXT_CALLED",
-        entityType: "Doctor",
-        entityId: resolvedDoctorId,
+    const target = await resolveDoctorByIdOrSlug(params.doctorId, undefined, { lean: true });
+    if (!target) throw createApiError("Doctor not found", 404, "DOCTOR_NOT_FOUND");
+    return appointmentWrite(String(target._id), async () => {
+      const before = await this.getLiveQueueSummary(params);
+      const {
         doctorId: resolvedDoctorId,
-        details: { dateKey, slotKey: resolvedSlotKey, previousToken: currentServingToken, nextToken: nextServingToken },
-      }).catch(() => {});
-    }
+        dateKey,
+        activeSlotKey: resolvedSlotKey,
+        currentServingToken,
+      } = before;
+      if (!before.slots.some((s) => s.slotKey === resolvedSlotKey) || dateKey !== istNow().dateKey)
+        throw createApiError("Select a valid session for today.", 409, "INVALID_SLOT");
+      if (params.operation) {
+        if (!["pause", "resume", "delay"].includes(params.operation))
+          throw createApiError("Unknown queue action", 400, "INVALID_ACTION");
+        const slot = before.slots.find((s) => s.slotKey === resolvedSlotKey)!;
+        const delay = params.operation === "delay";
+        await SlotCounter.updateOne(
+          { doctorId: target._id, slotKey: resolvedSlotKey, dateKey },
+          {
+            $set: delay
+              ? { resumeAt: new Date(Math.max(Date.now(), slot.resumeAt?.getTime() || 0) + 15 * 60000) }
+              : { paused: params.operation === "pause", resumeAt: null },
+            $setOnInsert: {
+              slotLabel: slot.displayLabel,
+              organizationId: target.organizationId,
+              lastTokenNumber: slot.lastTokenNumber,
+              activeCount: slot.bookedCount,
+            },
+          },
+          { upsert: true }
+        );
+        return this.getLiveQueueSummary(params);
+      }
+      if (
+        (params.expectedToken !== undefined && params.expectedToken !== currentServingToken) ||
+        (params.expectedNext !== undefined && params.expectedNext !== before.nextTokenNumber)
+      )
+        throw createApiError("Queue changed. Review the updated list.", 409, "QUEUE_CHANGED");
+      const waiting = await this.waiting(target._id, dateKey, resolvedSlotKey);
+      const current = waiting.find((a) => a.tokenNumber === currentServingToken);
+      if (current) {
+        if (params.completeCurrent === false) return before;
+        current.status = "COMPLETED";
+        current.finishedAt = new Date();
+        await current.save();
+      }
+      const next = waiting.find((a) => a.tokenNumber !== currentServingToken);
+      const nextServingToken = next?.tokenNumber || 0;
+      if (next) {
+        next.startedAt = new Date();
+        next.checkedInAt ||= new Date();
+        await next.save();
+      }
+      await SlotCounter.updateOne(
+        { doctorId: target._id, dateKey, slotKey: resolvedSlotKey },
+        { $set: { currentServingToken: nextServingToken } }
+      );
+      if (params.actor?.userId) {
+        await logAuditEvent({
+          userId: params.actor.userId,
+          userEmail: params.actor.email || "",
+          userRole: (params.actor.role as any) || "ONLY_DOCTOR",
+          action: "OPD_QUEUE_NEXT_CALLED",
+          entityType: "Doctor",
+          entityId: resolvedDoctorId,
+          doctorId: resolvedDoctorId,
+          details: {
+            dateKey,
+            slotKey: resolvedSlotKey,
+            previousToken: currentServingToken,
+            nextToken: nextServingToken,
+          },
+        }).catch(() => {});
+      }
 
-    return this.getLiveQueueSummary({
-      doctorId: resolvedDoctorId,
-      dateStr: dateKey,
-      slotKey: params.slotKey,
+      return this.getLiveQueueSummary({
+        doctorId: resolvedDoctorId,
+        dateStr: dateKey,
+        slotKey: resolvedSlotKey,
+      });
     });
   }
 
-  /**
-   * Syncs Live OPD pointer if the currently serving appointment was finished manually in table.
-   */
-  public static async syncQueueAfterManualStatusFinish(appointment: IAppointment): Promise<void> {
-    if (!appointment.tokenNumber) return;
-    const dateKey = normalizeDateKey(appointment.appointmentDate);
-    const slotKey = appointment.slotKey || inferSlotKeyFromLabel(appointment.timeSlot);
-    const counter = await SlotCounter.findOne({
-      doctorId: appointment.doctorId,
-      dateKey,
-      slotKey,
-    }).lean();
-
-    if (counter && counter.currentServingToken === appointment.tokenNumber) {
-      const nextWaiting = await Appointment.findOne({
-        doctorId: appointment.doctorId,
-        slotKey,
-        appointmentDate: buildDateDayQueryRange(dateKey),
-        status: { $in: ["PENDING", "CONFIRMED"] },
-        tokenNumber: { $gt: appointment.tokenNumber },
-      })
-        .sort({ tokenNumber: 1 })
-        .select("tokenNumber appointmentDate")
-        .lean();
-
-      const nextToken =
-        nextWaiting && normalizeDateKey(nextWaiting.appointmentDate) === dateKey
-          ? Number(nextWaiting.tokenNumber || 0)
-          : 0;
-
-      await SlotCounter.updateOne(
-        { _id: counter._id },
-        { $set: { currentServingToken: nextToken } }
-      );
+  public static async syncQueueAfterManualStatusFinish(row: IAppointment): Promise<void> {
+    const dateKey = normalizeDateKey(row.appointmentDate),
+      slotKey = row.slotKey || inferSlotKeyFromLabel(row.timeSlot);
+    const filter = { doctorId: row.doctorId, slotKey, dateKey, currentServingToken: row.tokenNumber };
+    if (!row.tokenNumber || !(await SlotCounter.exists(filter))) return;
+    const waiting = await this.waiting(row.doctorId, dateKey, slotKey);
+    const next = waiting[0];
+    await SlotCounter.updateOne(filter, { $set: { currentServingToken: next?.tokenNumber || 0 } });
+    if (next) {
+      next.startedAt = new Date();
+      next.checkedInAt ||= new Date();
+      await next.save();
     }
   }
 }

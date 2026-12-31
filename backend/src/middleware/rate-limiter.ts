@@ -25,6 +25,7 @@ cleanupTimer.unref();
 export function createRateLimiter(options: {
   windowMs: number;
   maxRequests: number;
+  scope?: string;
   message?: string;
 }) {
   return (req: Request, res: Response, next: NextFunction): void => {
@@ -34,7 +35,7 @@ export function createRateLimiter(options: {
     }
 
     const ip = getRateLimitIp(req) || "anonymous";
-    const key = `${req.baseUrl || req.path}:${ip}`;
+    const key = `${options.scope || req.baseUrl || req.path}:${ip}`;
     const now = Date.now();
 
     if (memoryStore.size > 1000) {

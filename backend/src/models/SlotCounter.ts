@@ -10,6 +10,8 @@ export interface ISlotCounter extends Document {
   dateKey: string; // YYYY-MM-DD (IST)
   slotKey: string; // Normalized e.g. "09:00-13:00" or "REGULAR"
   slotLabel: string; // Human-readable e.g. "09:00 AM - 01:00 PM"
+  paused?: boolean;
+  resumeAt?: Date | null;
   activeCount: number; // Non-cancelled bookings holding seats in this slot
   lastTokenNumber: number; // Monotonically increasing issued token # for this slot/day
   currentServingToken: number; // Live OPD token currently being served
@@ -47,6 +49,8 @@ const SlotCounterSchema = new Schema<ISlotCounter>(
       required: true,
       trim: true,
     },
+    paused: Boolean,
+    resumeAt: Date,
     activeCount: {
       type: Number,
       default: 0,

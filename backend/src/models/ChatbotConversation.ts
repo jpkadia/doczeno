@@ -37,6 +37,8 @@ export interface IAppointmentDraft {
   patientEmail?: string;
   appointmentDate?: string;
   timeSlot?: string;
+  scheduledStart?: string;
+  scheduledTime?: string;
   notes?: string;
   /** Departments chosen by the classifier for a complaint outside the vocabulary; empty when unknown. */
   reasonDepartments?: string[];
@@ -147,6 +149,8 @@ const AppointmentDraftSchema = new Schema<IAppointmentDraft>(
       default: "COLLECTING",
     },
     bookingKey: String,
+    scheduledStart: String,
+    scheduledTime: String,
     processingAt: Date,
     specialization: String,
     patientName: { type: String, trim: true },

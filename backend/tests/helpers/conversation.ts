@@ -144,6 +144,9 @@ async function build(app: Application, conversation: Conversation): Promise<Worl
     doctors[key] = String(doctor._id);
   }
   const { org } = await createHospitalFixture({ slug: "city-hospital" });
+  // The hospital must be open during the doctors’ 8–9 PM visits too.
+  org.workingHours=consultationHours;
+  await org.save();
   for (const key of ["heart", "general", "bones"] as const) {
     const { name, specialization, slug, gender, yearsOfExperience } = team[key];
     const { doctor } = await createHospitalDoctorFixture(org._id, "city-hospital", { slug, doctorName: name, specialization });

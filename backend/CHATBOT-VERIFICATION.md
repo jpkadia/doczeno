@@ -46,7 +46,7 @@ Reviewed 26 December 2026. Scope covers the patient widget, booking handoff, pub
 ## Current verification
 
 - `npm run test:conversations`: 75 patient conversations with 442 messages, and ten more. On 27 December 2026 all of them passed on the development computer. One day earlier 22 of the 75 failed; see "Repaired defects".
-- `npm run test:integration`: 133 tests in 17 files. Five check the test suite itself. They use the real Express routes and an isolated MongoDB. The clock is set to 08:30 India time so that same-day slots are open whenever the suite runs.
+- `npm run test:integration`: 163 tests in 19 files. Five check the test suite itself. They use the real Express routes and an isolated MongoDB. The clock is set to 08:30 India time so that same-day slots are open whenever the suite runs.
 - [Safety tests](tests/chatbot-safety.test.ts) cover the defects found in the second review: wrong cancellation, reschedule for another person, double booking, failed release of the old visit, several complaints, unlisted procedures, automatic content, doctor gender, full days and unsigned desk bookings. 33 of the first 37 failed on the code before the fix.
 - `npm run test:unit`: 9, 38 and 7 checks (54), including about 125 patient phrases and a list of common Indian names that must never reach the model.
 - Browser check of a production build against a separate test database: chat booking, side question, status form, cancellation, ended slot, desktop and mobile width, light and dark mode.

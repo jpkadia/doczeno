@@ -1,8 +1,10 @@
+import {scheduleWrite} from "@/services/appointment-schedule-guard";
 import { Router, Request, Response, NextFunction } from "express";
 import mongoose from "mongoose";
 import { DoctorService } from "@/services/doctor.service";
 import { MediaService } from "@/services/media.service";
-import { CustomDomainService } from "@/services/custom-domain.service";
+import { checkDoctorSlugChange, childWebsiteSlug, saveDoctorSlug } from "@/services/slug.service";
+import { deleteDoctorWebsites } from "@/services/tenant-deletion.service";
 import { doctorCreateSchema, doctorUpdateSchema } from "@/validations";
 import { requireAuthenticatedUser } from "@/middleware/auth";
 import {
@@ -16,19 +18,13 @@ import {
   Website,
   Doctor,
   User,
-  AIContent,
   Media,
-  Appointment,
-  Review,
-  PlatformConfig,
-  ChatbotConversation,
 } from "@/models";
 import {
   resolveDoctorByIdOrSlug,
   resolveOrganizationByIdOrSlug,
 } from "@/utils/entity-resolver";
 import { logAuditEvent } from "@/services/audit.service";
-import { RESERVED_SLUGS } from "@/constants/healthcare";
 
 export const doctorRouter = Router();
 
@@ -184,76 +180,9 @@ doctorRouter.patch(
         await Website.updateMany({ doctorId: doctor._id }, { $set: seoUpdates });
       }
 
-      // Slug customization update
-      if (updateData.slug && typeof updateData.slug === "string") {
-        const newSlug = updateData.slug.trim().toLowerCase().replace(/^-+|-+$/g, "");
-        if (newSlug !== doctor.slug) {
-          if (newSlug.length < 2 || newSlug.length > 60 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(newSlug)) {
-            res.status(400).json({
-              success: false,
-              error: "Invalid slug format. Must be 2-60 lowercase alphanumeric characters and single hyphens.",
-              code: "INVALID_SLUG",
-            });
-            return;
-          }
-          if (RESERVED_SLUGS.includes(newSlug as any)) {
-            res.status(400).json({
-              success: false,
-              error: "This URL identifier is reserved and cannot be used.",
-              code: "RESERVED_SLUG",
-            });
-            return;
-          }
+      const newSlug = await checkDoctorSlugChange(doctor, updateData.slug);
 
-          if (doctor.organizationId) {
-            // Scoped doctor under parent hospital
-            const duplicate = await Doctor.findOne({
-              organizationId: doctor.organizationId,
-              slug: newSlug,
-              _id: { $ne: doctor._id },
-            });
-            if (duplicate) {
-              res.status(409).json({
-                success: false,
-                error: "This doctor URL slug is already taken in this hospital.",
-                code: "SLUG_ALREADY_EXISTS",
-              });
-              return;
-            }
-
-            const parentOrg = await Organization.findById(doctor.organizationId);
-            const parentSlug = parentOrg?.slug || "";
-            const childWebSlug = parentSlug ? `${parentSlug}-${newSlug}` : newSlug;
-
-            doctor.slug = newSlug;
-            await Website.updateMany(
-              { doctorId: doctor._id },
-              { $set: { slug: childWebSlug } }
-            );
-          } else {
-            // Autonomous / Only Doctor root slug
-            const [existingOrg, existingWebsite, existingDoc] = await Promise.all([
-              Organization.findOne({ slug: newSlug }),
-              Website.findOne({ slug: newSlug, doctorId: { $ne: doctor._id } }),
-              Doctor.findOne({ organizationId: null, slug: newSlug, _id: { $ne: doctor._id } }),
-            ]);
-            if (existingOrg || existingWebsite || existingDoc) {
-              res.status(409).json({
-                success: false,
-                error: "This website URL slug is already taken. Please choose another.",
-                code: "SLUG_ALREADY_EXISTS",
-              });
-              return;
-            }
-
-            doctor.slug = newSlug;
-            await Website.updateMany(
-              { doctorId: doctor._id },
-              { $set: { slug: newSlug } }
-            );
-          }
-        }
-      }
+      await MediaService.attachUpdatedPhotos(updateData, doctor._id, "DOCTOR");
 
       // Doctor photo replacement: Clean up old photo permanently from Cloudinary & Media collection
       if (
@@ -266,11 +195,6 @@ doctorRouter.patch(
         const oldPublicId = doctor.doctorPhoto.publicId;
         await MediaService.destroyCloudinaryAsset(oldPublicId);
         await Media.deleteMany({ publicId: oldPublicId });
-      }
-
-      // Mark newly attached doctorPhoto as attached in Media collection
-      if (updateData.doctorPhoto && updateData.doctorPhoto.publicId) {
-        await MediaService.markMediaAsAttached([updateData.doctorPhoto], doctor._id, "DOCTOR");
       }
 
       // Disallow deleting/emptying doctorPhoto (doctor photo can only be replaced, never emptied)
@@ -333,8 +257,13 @@ doctorRouter.patch(
       delete updateData.slug;
       delete updateData._id;
 
+      if (newSlug) {
+        await saveDoctorSlug(doctor, newSlug);
+        doctor.slug = newSlug;
+      }
+      delete updateData.bookingRevision;
       Object.assign(doctor, updateData);
-      await doctor.save();
+      await scheduleWrite("doctor", doctor._id,updateData,async()=>doctor.save());
 
       await logAuditEvent({
         userId: user.userId,
@@ -345,7 +274,7 @@ doctorRouter.patch(
         entityId: doctor._id.toString(),
         organizationId: doctor.organizationId ? doctor.organizationId.toString() : null,
         doctorId: doctor._id.toString(),
-        details: { fields: Object.keys(updateData) },
+        details: { fields: [...Object.keys(updateData), ...(newSlug ? ["slug"] : [])] },
       });
 
       res.status(200).json({
@@ -522,8 +451,10 @@ doctorRouter.post(
         const parentOrg = await Organization.findById(doctor.organizationId);
         if (parentOrg) {
           await Website.create({
-            slug: `${parentOrg.slug}-${doctor.slug}`,
+            slug: await childWebsiteSlug(parentOrg.slug, doctor.slug),
             websiteType: "HOSPITAL_DOCTOR",
+            ownerType: "DOCTOR",
+            ownerId: doctor._id,
             doctorId: doctor._id,
             organizationId: parentOrg._id,
             templateId: parentOrg.selectedTheme,
@@ -800,54 +731,7 @@ doctorRouter.delete(
           return;
         }
 
-        // 1. Clean up custom domains & delete doctor website records
-        const doctorWebsites = await Website.find({ doctorId: doctor._id });
-        for (const dw of doctorWebsites) {
-          if (dw.customDomain) {
-            await CustomDomainService.removeCustomDomain(dw).catch(() => {});
-          }
-        }
-        await Website.deleteMany({ doctorId: doctor._id });
-
-        // 2. Delete doctor record
-        await Doctor.findByIdAndDelete(doctor._id);
-
-        // 3. Delete user account associated with doctor
-        await User.deleteMany({ doctorProfileId: doctor._id });
-
-        // 4. Delete AI Content & Review records
-        await AIContent.deleteMany({ targetId: doctor._id.toString() });
-        await Review.deleteMany({ doctorId: doctor._id });
-
-        // 5. Delete Media assets and destroy Cloudinary assets
-        if (doctor.doctorPhoto?.publicId) {
-          await MediaService.destroyCloudinaryAsset(doctor.doctorPhoto.publicId);
-        }
-        if (Array.isArray(doctor.clinicPhotos)) {
-          for (const p of doctor.clinicPhotos) {
-            if (p?.publicId) {
-              await MediaService.destroyCloudinaryAsset(p.publicId);
-            }
-          }
-        }
-        await Media.deleteMany({
-          $or: [
-            { doctorId: doctor._id },
-            { ownerId: doctor._id.toString() },
-            { attachedEntityId: doctor._id },
-          ],
-        });
-
-        // 6. Delete Appointments
-        await Appointment.deleteMany({ doctorId: doctor._id });
-
-        // 7. Delete Chatbot conversations & increment deleted count
-        await ChatbotConversation.deleteMany({ doctorId: doctor._id });
-        await PlatformConfig.findOneAndUpdate(
-          {},
-          { $inc: { deletedDoctorsCount: 1 } },
-          { upsert: true }
-        ).catch(() => {});
+        await deleteDoctorWebsites([doctor]);
 
         await logAuditEvent({
           userId: req.user!.userId,

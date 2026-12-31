@@ -11,6 +11,7 @@ export interface IDoctor extends Document {
   yearsOfExperience: number;
   whatsApp?: string;
   email: string;
+  bookingRevision?: number;
   consultationHours?: string;
   weeklyOff?: string;
   appointmentRequired: boolean;
@@ -112,6 +113,7 @@ const DoctorSchema = new Schema<IDoctor>(
       lowercase: true,
       trim: true,
     },
+    bookingRevision: { type: Number, select: false },
     consultationHours: {
       type: String,
       trim: true,

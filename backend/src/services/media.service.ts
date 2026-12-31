@@ -2,7 +2,7 @@ import crypto from "crypto";
 import path from "path";
 import fs from "fs";
 import mongoose from "mongoose";
-import { Media, IMedia, Doctor, Organization } from "@/models";
+import { Media, IMedia, Doctor, OnboardingDraft, Organization, Website } from "@/models";
 import { getEnv } from "@/config/env";
 import { MediaAsset, AuthUserPayload } from "@/types";
 import { v2 as cloudinary } from "cloudinary";
@@ -293,12 +293,7 @@ export class MediaService {
     if (!record) return false;
 
     // Check ownership
-    if (
-      actor.role !== "SUPERADMIN" &&
-      record.ownerId.toString() !== actor.organizationId &&
-      record.ownerId.toString() !== actor.doctorProfileId &&
-      record.ownerId.toString() !== actor.userId
-    ) {
+    if (record.ownerId.toString() !== actor.userId && !(await this.canManage(actor, [record.ownerId.toString()]))) {
       throw new AppError("You do not have permission to delete this photo.", 403, "FORBIDDEN");
     }
 
@@ -388,6 +383,7 @@ export class MediaService {
     }
 
     // Destroy on Cloudinary or local disk
+    const failed: string[] = [];
     for (const pid of publicIdsToDestroy) {
       if (pid.startsWith("local/")) {
         const localPath = path.resolve(
@@ -402,20 +398,100 @@ export class MediaService {
             // Ignore error
           }
         }
-      } else {
-        await this.destroyCloudinaryAsset(pid);
+      } else if (!(await this.destroyCloudinaryAsset(pid))) {
+        failed.push(pid);
       }
+    }
+
+    // A photo that Cloudinary did not delete keeps its record, so the 12-hourly cleanup tries again.
+    if (failed.length) {
+      console.warn(`[Media] ${failed.length} photo(s) could not be deleted from Cloudinary yet.`);
+      await Media.updateMany({ publicId: { $in: failed } }, { $set: { isAttached: false, ownerId: "deleted" } });
     }
 
     // Delete DB records
     const res = await Media.deleteMany({
       $or: [
         { ownerId: { $in: validOwnerIds } },
-        { publicId: { $in: Array.from(publicIdsToDestroy) } },
+        { publicId: { $in: Array.from(publicIdsToDestroy).filter((pid) => !failed.includes(pid)) } },
       ],
     });
 
     return res.deletedCount || 0;
+  }
+
+  /** The doctors and hospitals whose live website uses this photo. Empty for a photo of an unfinished form. */
+  static async liveOwners(publicId = "", url = ""): Promise<string[]> {
+    const wanted = [...(publicId ? [{ publicId }] : []), ...(url ? [{ fileUrl: url }] : [])];
+    if (!wanted.length) return [];
+    const records = await Media.find({ $or: wanted }).select("publicId fileUrl isAttached ownerId").lean();
+
+    // The recorded owner decides, so nobody gains rights over a photo by linking to it.
+    const attached = records.filter((r) => r.isAttached);
+    const recorded = await this.existing(attached.map((r) => String(r.ownerId)));
+    const settled = attached.filter((r) => recorded.has(String(r.ownerId)));
+    const open = <T,>(values: T[], done: T[]) => [...new Set(values)].filter((v) => v && !done.includes(v));
+    const ids = open([publicId, ...records.map((r) => r.publicId)], settled.map((r) => r.publicId));
+    const urls = open([url, ...records.map((r) => r.fileUrl)], settled.map((r) => r.fileUrl));
+    const uses = (fields: string[], links: string[] = []) => ({
+      $or: [
+        ...fields.flatMap((f) => [{ [f + ".publicId"]: { $in: ids } }, { [f + ".url"]: { $in: urls } }]),
+        ...links.map((f) => ({ [f]: { $in: urls } })),
+      ],
+    });
+    const [doctors, organizations, sites] = await Promise.all([
+      Doctor.find(uses(["doctorPhoto", "clinicLogo", "clinicPhotos"])).distinct("_id"),
+      Organization.find(uses(["logo", "buildingPhoto", "galleryPhotos"], ["faviconUrl"])).distinct("_id"),
+      Website.find(uses([], ["faviconUrl", "seoMetadata.ogImage"])).distinct("ownerId"),
+    ]);
+    return [...new Set([...recorded, ...[...doctors, ...organizations, ...sites].map(String)])];
+  }
+
+  /** Which of these ids belong to a doctor or hospital that still exists. */
+  private static async existing(ownerIds: string[]): Promise<Set<string>> {
+    const valid = ownerIds.filter((id) => /^[a-f\d]{24}$/i.test(id));
+    if (!valid.length) return new Set();
+    const found = await Promise.all([
+      Doctor.find({ _id: { $in: valid } }).distinct("_id"),
+      Organization.find({ _id: { $in: valid } }).distinct("_id"),
+    ]);
+    return new Set(found.flat().map(String));
+  }
+
+  /** A doctor manages their own photos; a hospital admin also those of the hospital's doctors. */
+  static async canManage(actor: AuthUserPayload, ownerIds: string[]): Promise<boolean> {
+    if (actor.role === "SUPERADMIN") return true;
+    const others = ownerIds.filter((id) => id !== actor.doctorProfileId);
+    if (!others.length) return true;
+    if (actor.role !== "HOSPITAL_ADMIN" || !actor.organizationId) return false;
+    const doctors = others.filter((id) => id !== actor.organizationId);
+    if (doctors.some((id) => !/^[a-f\d]{24}$/i.test(id))) return false;
+    return (await Doctor.countDocuments({ _id: { $in: doctors }, organizationId: actor.organizationId })) === new Set(doctors).size;
+  }
+
+  /** Stops a website from taking over a photo that belongs to another website. */
+  static async assertPhotosFree(assets: Array<MediaAsset | undefined | null>, entityId?: unknown): Promise<void> {
+    const ids = assets.map((a) => a?.publicId).filter((p): p is string => typeof p === "string" && Boolean(p.trim()));
+    if (!ids.length) return;
+    const taken = (await Media.find({ publicId: { $in: ids }, isAttached: true }).distinct("ownerId")).map(String)
+      .filter((id) => id !== String(entityId));
+    if ((await this.existing(taken)).size) {
+      throw new AppError("One of these photos belongs to another website. Please upload it again.", 403, "PHOTO_NOT_YOURS");
+    }
+  }
+
+  /** Records every photo of a profile update as in use, so that the cleanup of unused uploads never removes it. */
+  static async attachUpdatedPhotos(update: any, entityId: unknown, entityType: "DOCTOR" | "ORGANIZATION"): Promise<void> {
+    const lists = [update?.clinicPhotos, update?.galleryPhotos].filter(Array.isArray).flat();
+    const assets = [update?.doctorPhoto, update?.clinicLogo, update?.logo, update?.buildingPhoto, ...lists].filter(Boolean);
+    await this.assertPhotosFree(assets, entityId);
+    await this.markMediaAsAttached(assets, entityId, entityType);
+    if (typeof update?.faviconUrl === "string" && update.faviconUrl) {
+      await Media.updateMany(
+        { fileUrl: update.faviconUrl, isAttached: { $ne: true } },
+        { $set: { isAttached: true, attachedEntityId: entityId, attachedEntityType: entityType, ownerId: String(entityId) } }
+      );
+    }
   }
 
   /**
@@ -439,27 +515,20 @@ export class MediaService {
       record = await Media.findOne({ fileUrl: cleanUrl });
     }
 
-    // If attached to an active entity and actor is provided, enforce permission
-    if (record && record.isAttached && actor) {
-      if (
-        actor.role !== "SUPERADMIN" &&
-        record.ownerId?.toString() !== actor.organizationId &&
-        record.ownerId?.toString() !== actor.doctorProfileId &&
-        record.ownerId?.toString() !== actor.userId
-      ) {
-        throw new AppError("You do not have permission to delete this photo.", 403, "FORBIDDEN");
-      }
+    // A photo of a live website may only be deleted by the admin of that website or the superadmin.
+    const owners = await this.liveOwners(cleanPublicId, cleanUrl);
+    if (owners.length && !(actor && (await this.canManage(actor, owners)))) {
+      throw new AppError("You do not have permission to delete this photo.", 403, "FORBIDDEN");
     }
 
-    // Destroy on Cloudinary if publicId exists
-    const targetPublicId = cleanPublicId || record?.publicId;
-    if (targetPublicId) {
-      await this.destroyCloudinaryAsset(targetPublicId);
-    }
-
-    // Delete record from Media collection if exists
-    if (record) {
+    // Without a record or a website that uses it, an id is only a guess and nothing is removed from storage.
+    const targetPublicId = record?.publicId || (owners.length ? cleanPublicId : "");
+    const destroyed = !targetPublicId || (await this.destroyCloudinaryAsset(targetPublicId));
+    if (record && destroyed) {
       await Media.findByIdAndDelete(record._id);
+    } else if (record) {
+      // The 12-hourly cleanup tries again.
+      await Media.updateOne({ _id: record._id }, { $set: { isAttached: false, ownerId: "deleted" } });
     }
 
     // If skipEntityUnset is true (e.g. when replacing a photo), do NOT unset the entity fields!
@@ -490,20 +559,11 @@ export class MediaService {
     }
 
     // Clean up references in Organization collection
-    const orgMatch: any[] = [];
-    if (cleanPublicId) {
-      orgMatch.push({ "logo.publicId": cleanPublicId });
-    }
-    if (cleanUrl) {
-      orgMatch.push({ "logo.url": cleanUrl });
-    }
-    if (orgMatch.length > 0) {
-      await Organization.updateMany(
-        { $or: orgMatch },
-        {
-          $unset: { logo: 1 },
-        }
-      );
+    for (const field of ["logo", "buildingPhoto"]) {
+      const match: any[] = [];
+      if (cleanPublicId) match.push({ [field + ".publicId"]: cleanPublicId });
+      if (cleanUrl) match.push({ [field + ".url"]: cleanUrl });
+      await Organization.updateMany({ $or: match }, { $unset: { [field]: 1 } });
     }
 
     if (cleanPublicId) {
@@ -529,13 +589,21 @@ export class MediaService {
   static async deleteDraftAsset(publicId: string): Promise<boolean> {
     const id = publicId.trim();
     if (!id) return false;
-    const [attached, doctor, organization] = await Promise.all([
-      Media.exists({ publicId: id, isAttached: true }),
-      Doctor.exists({ $or: ["doctorPhoto", "clinicLogo", "clinicPhotos"].map(field => ({ [field + ".publicId"]: id })) }),
-      Organization.exists({ $or: ["logo", "buildingPhoto", "galleryPhotos"].map(field => ({ [field + ".publicId"]: id })) }),
-    ]);
-    if (attached || doctor || organization) return false;
+    if ((await this.liveOwners(id)).length) return false;
     return this.deleteAssetByPublicId(id);
+  }
+
+  /** Deletes an unfinished form together with the photos that no website uses. */
+  static async deleteDraft(draft: { _id: unknown; formData?: unknown }): Promise<void> {
+    const ids = new Set<string>();
+    const collect = (value: any): void => {
+      if (!value || typeof value !== "object") return;
+      if (typeof value.publicId === "string" && value.publicId.trim()) ids.add(value.publicId.trim());
+      Object.values(value).forEach(collect);
+    };
+    collect(draft.formData);
+    for (const id of ids) await this.deleteDraftAsset(id).catch(() => {});
+    await OnboardingDraft.findByIdAndDelete(draft._id);
   }
 
   /**
@@ -581,8 +649,11 @@ export class MediaService {
 
     for (const item of orphaned) {
       try {
-        if (item.publicId) {
-          await this.destroyCloudinaryAsset(item.publicId);
+        // Saved by an older version without being recorded as in use.
+        if ((await this.liveOwners(item.publicId, item.fileUrl)).length) continue;
+        if (item.publicId && !(await this.destroyCloudinaryAsset(item.publicId))) {
+          errors.push(`Failed to purge ${item.publicId}: Cloudinary did not delete it`);
+          continue;
         }
         await Media.findByIdAndDelete(item._id);
         deletedCount++;

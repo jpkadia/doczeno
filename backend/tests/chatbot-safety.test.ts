@@ -129,7 +129,7 @@ describe("Reschedule", () => {
     expect(await Appointment.countDocuments({ status: "PENDING" })).toBe(2);
   });
 
-  it("still gives the new ID when the old visit cannot be released, and lets the patient retry", async () => {
+  it("commits the replacement and cancellation together even if the receipt lookup fails", async () => {
     await createOnlyDoctorFixture({ slug });
     const id = await book();
     await start();
@@ -145,8 +145,6 @@ describe("Reschedule", () => {
     expect(done.appointmentId).toBeTruthy();
     expect(done.appointmentId).not.toBe(id);
     expect(done.response).toContain(id);
-    expect(await statusOf(id)).toBe("PENDING");
-    expect((await chat("owner", "yes")).response).toMatch(/cancelled/i);
     expect(await statusOf(id)).toBe("CANCELLED");
     expect(await statusOf(done.appointmentId!)).toBe("PENDING");
   });
@@ -324,8 +322,18 @@ describe("Finding a doctor", () => {
     const hours = JSON.parse((await Doctor.findById(skin._id).lean())!.consultationHours as string);
     for (const day of hours) for (const s of day.slots) s.maxPatients = 1;
     await Doctor.updateMany({}, { $set: { consultationHours: JSON.stringify(hours) } });
-    const full = async (doctorId: unknown, patientPhone: string) => expect((await post("/appointments", { doctorId: String(doctorId), patientName: "Seat Taken", patientAge: 30,
-      patientPhone, appointmentDate: tomorrow(), timeSlot: "09:00 AM - 08:00 PM", notes: "checkup" })).status).toBe(201);
+    const full = async (doctorId: unknown, patientPhone: string) => {
+      const slotsRes = await request(app).get("/api/v1/appointments/slots").query({ doctorId: String(doctorId), date: tomorrow() });
+      const slot = slotsRes.body.data.slots[0];
+      const payload = {
+        doctorId: String(doctorId), patientName: "Seat Taken", patientAge: 30,
+        patientPhone, appointmentDate: tomorrow(), timeSlot: slot.displayLabel,
+        scheduledStart: slot.availableStarts[0], notes: "checkup", source: "WEBSITE_FORM",
+      };
+      const hold = await post("/appointments/hold", payload);
+      expect(hold.status).toBe(200);
+      expect((await post("/appointments", { ...payload, formHold: hold.body.key })).status).toBe(201);
+    };
     await full(skin._id, "9811111111");
     const some = (await chat("p", "Which doctors are available tomorrow?")).response;
     expect(some).toMatch(/Hema[\s\S]*Mohan|Mohan[\s\S]*Hema/);
@@ -364,7 +372,13 @@ describe("Clinic desk bookings", () => {
       expect(await send(source, own.token)).toBe(201);
     }
     expect(await send("AI_CHATBOT")).toBe(400);
-    expect(await send("WEBSITE_FORM")).toBe(201);
+    expect(await send("WEBSITE_FORM")).toBe(400);
+    const slotRes = await request(app).get("/api/v1/appointments/slots").query({ doctorId: String(own.doctor._id), date: getTodayIstDateStr() });
+    const slot = slotRes.body.data.slots[0];
+    const formPayload = { ...body, source: "WEBSITE_FORM", timeSlot: slot.displayLabel, scheduledStart: slot.availableStarts[0] };
+    const holdRes = await request(app).post("/api/v1/appointments/hold").send(formPayload);
+    expect(holdRes.status).toBe(200);
+    expect((await request(app).post("/api/v1/appointments").send({ ...formPayload, formHold: holdRes.body.key })).status).toBe(201);
   });
 });
 
@@ -393,7 +407,7 @@ describe("Small steps in a conversation", () => {
   it("asks for another time when the visit is moved to the time it already has", async () => {
     await createOnlyDoctorFixture({ slug });
     const id = await book();
-    const same = await talk("owner", ["reschedule my appointment", phone, "tomorrow 11 am"]);
+    const same = await talk("owner", ["reschedule my appointment", phone, "tomorrow 10:30 am"]);
     expect(same.response).toMatch(/already on this date and time/i);
     expect(same.confirmationId).toBeFalsy();
     const moved = await chat("owner", "day after tomorrow");

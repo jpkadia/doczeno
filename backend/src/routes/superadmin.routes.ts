@@ -1,7 +1,7 @@
 import { Router, Request, Response, NextFunction } from "express";
 import mongoose from "mongoose";
 import { z } from "zod";
-import { Organization, Doctor, Website, User, Appointment, AIContent, Review, PlatformConfig, ChatbotConversation, AdminSession } from "@/models";
+import { Organization, Doctor, Website, User, Appointment, PlatformConfig, AdminSession } from "@/models";
 import { requireAuthenticatedUser } from "@/middleware/auth";
 import { requireRole } from "@/middleware/rbac";
 import { UserRole } from "@/types";
@@ -10,7 +10,8 @@ import { AuthService } from "@/services/auth.service";
 import { OtpService } from "@/services/otp.service";
 import { PlatformConfigService } from "@/services/platform-config.service";
 import { GeminiLoggerService } from "@/services/gemini-logger.service";
-import { MediaService } from "@/services/media.service";
+import { deleteDoctorWebsites, deleteHospitalWebsite } from "@/services/tenant-deletion.service";
+import { resolveDoctorByIdOrSlug } from "@/utils/entity-resolver";
 import { StaticExportService } from "@/services/static-export.service";
 import { CustomDomainService, MAX_CUSTOM_DOMAINS, buildDnsInstructions } from "@/services/custom-domain.service";
 
@@ -84,7 +85,7 @@ async function resolveOrganizationAdminContext(paramId: string) {
   const adminUser =
     (await User.findOne({ organizationId: org._id, role: UserRole.HOSPITAL_ADMIN })) ||
     (org.email
-      ? await User.findOne({ email: org.email.toLowerCase().trim(), role: UserRole.HOSPITAL_ADMIN })
+      ? await User.findOne({ email: org.email.toLowerCase().trim(), role: UserRole.HOSPITAL_ADMIN, organizationId: null })
       : null);
 
   if (adminUser && (!adminUser.organizationId || adminUser.organizationId.toString() !== org._id.toString())) {
@@ -98,7 +99,7 @@ async function resolveOrganizationAdminContext(paramId: string) {
 async function resolveDoctorAdminContext(paramId: string) {
   const doctor = mongoose.Types.ObjectId.isValid(paramId)
     ? await Doctor.findById(paramId)
-    : await Doctor.findOne({ slug: paramId.toLowerCase() });
+    : await resolveDoctorByIdOrSlug(paramId);
   if (!doctor) return null;
 
   const expectedRole = doctor.organizationId ? UserRole.HOSPITAL_DOCTOR : UserRole.ONLY_DOCTOR;
@@ -107,7 +108,7 @@ async function resolveDoctorAdminContext(paramId: string) {
     (await User.findOne({ doctorProfileId: doctor._id, role: expectedRole })) ||
     (await User.findOne({ doctorProfileId: doctor._id })) ||
     (doctor.email
-      ? await User.findOne({ email: doctor.email.toLowerCase().trim(), role: expectedRole })
+      ? await User.findOne({ email: doctor.email.toLowerCase().trim(), role: expectedRole, doctorProfileId: null })
       : null);
 
   if (doctorUser) {
@@ -906,59 +907,7 @@ superadminRouter.delete("/organizations/:id", async (req: Request, res: Response
     }
 
     const orgId = org._id;
-    const ownerIds: (mongoose.Types.ObjectId | string)[] = [orgId];
-    const additionalPublicIds: string[] = [];
-
-    if (org.logo?.publicId) additionalPublicIds.push(org.logo.publicId);
-    if (Array.isArray(org.galleryPhotos)) {
-      org.galleryPhotos.forEach((p: any) => {
-        if (p?.publicId) additionalPublicIds.push(p.publicId);
-      });
-    }
-
-    const hospitalDoctors = await Doctor.find({ organizationId: orgId });
-    for (const hd of hospitalDoctors) {
-      ownerIds.push(hd._id);
-      if (hd.doctorPhoto?.publicId) additionalPublicIds.push(hd.doctorPhoto.publicId);
-      if (hd.userId) {
-        ownerIds.push(hd.userId.toString());
-        await User.findByIdAndDelete(hd.userId);
-      }
-    }
-
-    // Permanently purge all tenant media from Cloudinary, local storage, and DB
-    await MediaService.purgeAllTenantMedia(ownerIds, additionalPublicIds);
-
-    // Permanently clean up all affiliated assets
-    await Doctor.deleteMany({ organizationId: orgId });
-    // Release any custom domains from Vercel Project before deleting DB records
-    const orgWebsites = await Website.find({
-      $or: [{ organizationId: orgId }, { ownerId: orgId }],
-      customDomain: { $exists: true, $nin: [null, ""] },
-    });
-    for (const w of orgWebsites) {
-      await CustomDomainService.removeCustomDomain(w).catch(() => {});
-    }
-
-    await User.deleteMany({ organizationId: orgId });
-    await Website.deleteMany({ $or: [{ organizationId: orgId }, { ownerId: orgId }] });
-    await AIContent.deleteMany({ $or: [{ organizationId: orgId }, { targetId: orgId }] });
-    await Review.deleteMany({ organizationId: orgId });
-    await Appointment.deleteMany({ organizationId: orgId });
-    await ChatbotConversation.deleteMany({
-      $or: [
-        { organizationId: orgId },
-        { "scope.organizationId": orgId },
-      ],
-    });
-    await Organization.findByIdAndDelete(orgId);
-
-    // Increment deleted count in PlatformConfig
-    await PlatformConfig.findOneAndUpdate(
-      {},
-      { $inc: { deletedDoctorsCount: hospitalDoctors.length || 1 } },
-      { upsert: true }
-    );
+    await deleteHospitalWebsite(org);
 
     await logAuditEvent({
       userId: req.user!.userId,
@@ -1090,7 +1039,7 @@ superadminRouter.patch("/doctors/:id/status", async (req: Request, res: Response
       doctor = await Doctor.findById(paramId);
     }
     if (!doctor) {
-      doctor = await Doctor.findOne({ slug: paramId.toLowerCase() });
+      doctor = await resolveDoctorByIdOrSlug(paramId);
     }
     if (!doctor) {
       res.status(404).json({ success: false, error: "Doctor not found", code: "NOT_FOUND" });
@@ -1156,7 +1105,7 @@ superadminRouter.patch("/doctors/:id/chatbot-settings", async (req: Request, res
       doctor = await Doctor.findById(paramId);
     }
     if (!doctor) {
-      doctor = await Doctor.findOne({ slug: paramId.toLowerCase() });
+      doctor = await resolveDoctorByIdOrSlug(paramId);
     }
     if (!doctor) {
       res.status(404).json({ success: false, error: "Doctor not found", code: "NOT_FOUND" });
@@ -1311,7 +1260,7 @@ superadminRouter.patch("/doctors/:id/ai-regenerate-settings", async (req: Reques
       doctor = await Doctor.findById(paramId);
     }
     if (!doctor) {
-      doctor = await Doctor.findOne({ slug: paramId.toLowerCase() });
+      doctor = await resolveDoctorByIdOrSlug(paramId);
     }
     if (!doctor) {
       res.status(404).json({ success: false, error: "Doctor not found", code: "NOT_FOUND" });
@@ -1616,7 +1565,7 @@ superadminRouter.delete("/doctors/:id", async (req: Request, res: Response, next
       doctor = await Doctor.findById(paramId);
     }
     if (!doctor) {
-      doctor = await Doctor.findOne({ slug: paramId.toLowerCase() });
+      doctor = await resolveDoctorByIdOrSlug(paramId);
     }
     if (!doctor) {
       res.status(404).json({ success: false, error: "Doctor not found", code: "NOT_FOUND" });
@@ -1624,60 +1573,7 @@ superadminRouter.delete("/doctors/:id", async (req: Request, res: Response, next
     }
 
     const docId = doctor._id;
-    const targetType = doctor.organizationId ? "HOSPITAL_DOCTOR" : "ONLY_DOCTOR";
-    const ownerIds: (mongoose.Types.ObjectId | string)[] = [docId];
-    const additionalPublicIds: string[] = [];
-
-    if (doctor.doctorPhoto?.publicId) additionalPublicIds.push(doctor.doctorPhoto.publicId);
-    if (doctor.clinicLogo?.publicId) additionalPublicIds.push(doctor.clinicLogo.publicId);
-    if (Array.isArray(doctor.clinicPhotos)) {
-      doctor.clinicPhotos.forEach((p: any) => {
-        if (p?.publicId) additionalPublicIds.push(p.publicId);
-      });
-    }
-
-    // Permanently clean up all doctor accounts
-    if (doctor.userId) {
-      ownerIds.push(doctor.userId.toString());
-      await User.findByIdAndDelete(doctor.userId);
-    }
-    if (doctor.email) {
-      await User.deleteMany({
-        email: doctor.email.toLowerCase().trim(),
-        role: doctor.organizationId ? UserRole.HOSPITAL_DOCTOR : UserRole.ONLY_DOCTOR,
-      });
-    }
-
-    // Permanently purge all tenant media from Cloudinary, local storage, and DB
-    await MediaService.purgeAllTenantMedia(ownerIds, additionalPublicIds);
-
-    // Release any custom domain from Vercel Project before deleting DB record
-    const docWebsites = await Website.find({
-      $or: [{ doctorId: docId }, { ownerId: docId }],
-      customDomain: { $exists: true, $nin: [null, ""] },
-    });
-    for (const w of docWebsites) {
-      await CustomDomainService.removeCustomDomain(w).catch(() => {});
-    }
-
-    await Website.deleteMany({ $or: [{ doctorId: docId }, { ownerId: docId }] });
-    await AIContent.deleteMany({ $or: [{ doctorId: docId }, { targetId: docId }, { targetType, targetId: docId }] });
-    await Review.deleteMany({ doctorId: docId });
-    await Appointment.deleteMany({ doctorId: docId });
-    await ChatbotConversation.deleteMany({
-      $or: [
-        { doctorId: docId },
-        { "scope.doctorId": docId },
-      ],
-    });
-    await Doctor.findByIdAndDelete(docId);
-
-    // Increment deleted count in PlatformConfig
-    await PlatformConfig.findOneAndUpdate(
-      {},
-      { $inc: { deletedDoctorsCount: 1 } },
-      { upsert: true }
-    );
+    await deleteDoctorWebsites([doctor]);
 
     await logAuditEvent({
       userId: req.user!.userId,

@@ -1,4 +1,5 @@
 "use client";
+import {watchAdminVisits} from "@/lib/appointment-admin";
 
 import * as React from "react";
 import { EffectiveWebsiteData } from "@/types";
@@ -112,15 +113,8 @@ function OnlyDoctorAdminWrapper({
   const [appointments, setAppointments] = React.useState<AppointmentItem[]>([]);
 
   React.useEffect(() => {
-    async function loadAppointments() {
-      try {
-        const res = await apiClient.get<{
-          success: boolean;
-          data?: { appointments?: any[] };
-        }>("/appointments");
-        if (res.success && res.data?.appointments) {
-          setAppointments(
-            res.data.appointments.map((a: any) => ({
+    return watchAdminVisits(initialWebsite.doctorId,undefined, rows => {
+      setAppointments(rows.map((a: any) => ({
               id: a._id || a.id,
               appointmentId: a.appointmentId || "",
               tokenNumber: typeof a.tokenNumber === "number" ? a.tokenNumber : undefined,
@@ -129,18 +123,12 @@ function OnlyDoctorAdminWrapper({
               patientPhone: a.patientPhone,
               patientAge: a.patientAge,
               appointmentDate: a.appointmentDate ? (new Date(a.appointmentDate).toISOString().split("T")[0] || "") : "",
-              timeSlot: a.timeSlot || a.preferredTimeSlot || "Morning",
+              checkedInAt:a.checkedInAt, timeSlot: a.scheduledTime || a.timeSlot || a.preferredTimeSlot || "Morning",
               status: a.status,
               notes: a.notes,
-            }))
-          );
-        }
-      } catch {
-        // Fallback to empty
-      }
-    }
-    loadAppointments();
-  }, []);
+            })));
+    });
+  }, [initialWebsite.doctorId]);
 
   const doctorData: OnlyDoctorData = {
     id: initialWebsite.doctorId || initialWebsite.slug,
@@ -278,15 +266,8 @@ function HospitalAdminWrapper({
   }, []);
 
   React.useEffect(() => {
-    async function loadHospitalAppointments() {
-      try {
-        const res = await apiClient.get<{
-          success: boolean;
-          data?: { appointments?: any[] };
-        }>("/appointments");
-        if (res.success && res.data?.appointments) {
-          setAppointments(
-            res.data.appointments.map((a: any) => ({
+    return watchAdminVisits(undefined,initialWebsite.organizationId, rows => {
+      setAppointments(rows.map((a: any) => ({
               id: a._id || a.id,
               appointmentId: a.appointmentId || "",
               tokenNumber: typeof a.tokenNumber === "number" ? a.tokenNumber : undefined,
@@ -296,18 +277,12 @@ function HospitalAdminWrapper({
               patientAge: a.patientAge,
               notes: a.notes,
               appointmentDate: a.appointmentDate ? (new Date(a.appointmentDate).toISOString().split("T")[0] || "") : "",
-              timeSlot: a.timeSlot || a.preferredTimeSlot || "Morning",
+              checkedInAt:a.checkedInAt, timeSlot: a.scheduledTime || a.timeSlot || a.preferredTimeSlot || "Morning",
               status: a.status,
               doctorName: a.doctorId?.doctorName || "",
-            }))
-          );
-        }
-      } catch {
-        // Fallback to empty
-      }
-    }
-    loadHospitalAppointments();
-  }, []);
+            })));
+    });
+  }, [initialWebsite.organizationId]);
 
   const hospitalData: HospitalData = {
     id: initialWebsite.organizationId || initialWebsite.slug,

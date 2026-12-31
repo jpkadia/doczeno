@@ -171,3 +171,46 @@ export async function createOnlyDoctorFixture(params?: {
 
   return { doctor, website, user, token: AuthService.generateToken(user) };
 }
+
+/**
+ * Helper for tests that book through the public WEBSITE_FORM route with a real 2-minute hold.
+ */
+export async function bookWebsiteAppointment(
+  requestFn: (method: "get" | "post", path: string) => any,
+  payload: Record<string, any>
+) {
+  const slotsRes = await requestFn("get", "/api/v1/appointments/slots").query({
+    doctorId: payload.doctorId,
+    organizationId: payload.organizationId || undefined,
+    date: payload.appointmentDate,
+  });
+  const slots = (slotsRes.body?.data?.slots || []) as Array<{
+    displayLabel: string;
+    slotKey: string;
+    availableStarts?: string[];
+  }>;
+  const reqTime = String(payload.timeSlot || "").toLowerCase();
+  const matched =
+    slots.find(
+      (s) =>
+        s.displayLabel.toLowerCase() === reqTime ||
+        s.slotKey.toLowerCase() === reqTime
+    ) ||
+    slots.find((s) => (s.availableStarts || []).length > 0) ||
+    slots[0];
+  const scheduledStart = payload.scheduledStart || matched?.availableStarts?.[0];
+  const holdPayload = {
+    ...payload,
+    source: "WEBSITE_FORM",
+    timeSlot: matched?.displayLabel || payload.timeSlot || "09:00 AM - 08:00 PM",
+    ...(scheduledStart ? { scheduledStart } : {}),
+  };
+  const holdRes = await requestFn("post", "/api/v1/appointments/hold").send(holdPayload);
+  if (holdRes.status !== 200) {
+    return holdRes;
+  }
+  return requestFn("post", "/api/v1/appointments").send({
+    ...holdPayload,
+    formHold: holdRes.body.key,
+  });
+}

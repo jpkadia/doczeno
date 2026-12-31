@@ -19,6 +19,8 @@ interface OtpVerificationDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   email: string;
+  /** Which kind of website is being created: an admin email can own one of each kind. */
+  formType: "ONLY_DOCTOR" | "HOSPITAL" | "HOSPITAL_DOCTOR";
   name?: string;
   onVerified: (otp: string) => Promise<void>;
 }
@@ -27,6 +29,7 @@ export function OtpVerificationDialog({
   open,
   onOpenChange,
   email,
+  formType,
   name,
   onVerified,
 }: OtpVerificationDialogProps) {
@@ -41,7 +44,7 @@ export function OtpVerificationDialog({
     try {
       setIsResending(true);
       setErrorMessage(null);
-      await apiClient.post("/onboarding/send-otp", { email, name });
+      await apiClient.post("/onboarding/send-otp", { email, name, formType });
       toast.success(`Verification code sent to ${email}`);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : (err as { message?: string })?.message || "Failed to send verification code. Please check your email.";
@@ -49,7 +52,7 @@ export function OtpVerificationDialog({
     } finally {
       setIsResending(false);
     }
-  }, [email, name]);
+  }, [email, name, formType]);
 
   // Send initial OTP when modal opens
   React.useEffect(() => {

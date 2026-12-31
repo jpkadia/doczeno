@@ -8,6 +8,7 @@ import {
   createHospitalFixture,
   createHospitalDoctorFixture,
   getTodayIstDateStr,
+  bookWebsiteAppointment,
 } from "./helpers/fixtures";
 
 const app = createApp();
@@ -31,9 +32,9 @@ describe("Appointments Concurrency & Privacy Status Tracking", () => {
           patientAge: 28 + idx,
           patientPhone: `987650010${idx}`,
           appointmentDate: todayStr,
-          timeSlot: "10:00 AM - 10:30 AM",
+          timeSlot: "09:00 AM - 08:00 PM",
           notes: "Fever and routine checkup",
-          source: idx % 2 === 0 ? "WEBSITE_FORM" : "SLUG_ADMIN",
+          source: idx % 2 === 0 ? "WALK_IN" : "SLUG_ADMIN",
         })
     );
 
@@ -67,8 +68,9 @@ describe("Appointments Concurrency & Privacy Status Tracking", () => {
     });
 
     const todayStr = getTodayIstDateStr();
+    const reqFn = (m: "get" | "post", p: string) => (m === "get" ? request(app).get(p) : request(app).post(p));
     const [r1, r2, r3] = await Promise.all([
-      request(app).post("/api/v1/appointments").send({
+      bookWebsiteAppointment(reqFn, {
         doctorId: doc1._id.toString(),
         organizationId: org._id.toString(),
         patientName: "Patient One",
@@ -76,9 +78,10 @@ describe("Appointments Concurrency & Privacy Status Tracking", () => {
         patientPhone: "9876511111",
         appointmentDate: todayStr,
         timeSlot: "Morning",
+        scheduledStart: "09:00",
         notes: "Chest evaluation",
       }),
-      request(app).post("/api/v1/appointments").send({
+      bookWebsiteAppointment(reqFn, {
         doctorId: doc2._id.toString(),
         organizationId: org._id.toString(),
         patientName: "Patient Two",
@@ -86,9 +89,10 @@ describe("Appointments Concurrency & Privacy Status Tracking", () => {
         patientPhone: "9876522222",
         appointmentDate: todayStr,
         timeSlot: "Evening",
+        scheduledStart: "09:00",
         notes: "Knee pain",
       }),
-      request(app).post("/api/v1/appointments").send({
+      bookWebsiteAppointment(reqFn, {
         doctorId: doc1._id.toString(),
         organizationId: org._id.toString(),
         patientName: "Patient Three",
@@ -96,6 +100,7 @@ describe("Appointments Concurrency & Privacy Status Tracking", () => {
         patientPhone: "9876533333",
         appointmentDate: todayStr,
         timeSlot: "Evening",
+        scheduledStart: "10:00",
         notes: "Follow-up visit",
       }),
     ]);
@@ -116,14 +121,15 @@ describe("Appointments Concurrency & Privacy Status Tracking", () => {
     const { website: siteB } = await createOnlyDoctorFixture({ slug: "dr-beta" });
     const todayStr = getTodayIstDateStr();
 
-    const createRes = await request(app).post("/api/v1/appointments").send({
+    const reqFn = (m: "get" | "post", p: string) => (m === "get" ? request(app).get(p) : request(app).post(p));
+    const createRes = await bookWebsiteAppointment(reqFn, {
       doctorId: docA._id.toString(),
       patientName: "Private Patient",
       patientAge: 35,
       patientPhone: "9988776655",
       patientEmail: "secret@patient.test",
       appointmentDate: todayStr,
-      timeSlot: "11:00 AM",
+      timeSlot: "10:30 AM",
       notes: "Skin rash",
     });
 

@@ -1,4 +1,5 @@
 "use client";
+import {watchVisits} from "@/lib/appointment-live";
 
 import * as React from "react";
 import { useState } from "react";
@@ -24,6 +25,7 @@ interface AppointmentStatusSectionProps {
 }
 
 interface AppointmentStatusData {
+  liveTicket?:string;liveDoctor?:string;checkedInAt?:string;
   appointmentId: string;
   tokenNumber?: number | null;
   slotKey?: string;
@@ -68,7 +70,25 @@ export function AppointmentStatusSection({
   const [foundByPhone, setFoundByPhone] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
-  const [showConfirmCancel, setShowConfirmCancel] = useState(false);
+  const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
+
+  const liveKey=JSON.stringify(results.map(r=>[r.liveDoctor,r.liveTicket]));
+  React.useEffect(()=>{
+    const items=JSON.parse(liveKey) as [string,string][];
+    let gone=false;
+    const stops=items.filter(([,t])=>!!t).map(([doctor,ticket])=>watchVisits(doctor,undefined,async()=>{
+      try{
+        const fresh=await apiClient.post<Pick<AppointmentStatusData,"queueInfo"|"status"|"checkedInAt">>("/appointments/live-status",{ticket});
+        if(!gone)setResults(prev=>prev.map(r=>r.liveTicket===ticket ? {...r,...fresh}:r));
+      }catch(error:any){
+        if(!gone && [403,404].includes(error.status)){
+          setResults(prev=>prev.filter(r=>r.liveTicket!==ticket));
+          setErrorMsg(error.status===404?"This appointment was removed.":"Live tracking ended. Check your appointment again.");
+        }
+      }
+    }));
+    return ()=>{gone=true;stops.forEach(stop=>stop());};
+  },[liveKey]);
 
   const handleCheckStatus = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -91,7 +111,7 @@ export function AppointmentStatusSection({
     setLoading(true);
     setErrorMsg(null);
     setResults([]);
-    setShowConfirmCancel(false);
+    setConfirmCancelId(null);
 
     try {
       const res: any = await apiClient.post("/appointments/check-status", {
@@ -109,6 +129,7 @@ export function AppointmentStatusSection({
       }
     } catch (err: any) {
       const msg =
+        err?.data?.error ||
         err?.response?.data?.error ||
         err?.message ||
         "Could not find an appointment under this clinic/hospital.";
@@ -118,8 +139,8 @@ export function AppointmentStatusSection({
     }
   };
 
-  const handleCancelAppointment = async () => {
-    const result = results[0];
+  const handleCancelAppointment = async (targetAppointmentId: string) => {
+    const result = results.find((r) => r.appointmentId === targetAppointmentId);
     if (!result || foundByPhone) return;
     if (phoneInput.replace(/\D/g, "").length < 10) {
       toast.error("To cancel, please enter the full mobile number used for this booking.");
@@ -136,13 +157,17 @@ export function AppointmentStatusSection({
 
       if (res?.success) {
         toast.success(res?.message || "Appointment successfully cancelled.");
-        setResults([{ ...result, status: "CANCELLED" }]);
-        setShowConfirmCancel(false);
+        setResults((prev) =>
+          prev.map((item) =>
+            item.appointmentId === result.appointmentId ? { ...item, status: "CANCELLED" } : item
+          )
+        );
+        setConfirmCancelId(null);
       } else {
         toast.error(res?.error || "Could not cancel appointment.");
       }
     } catch (err: any) {
-      toast.error(err?.response?.data?.error || "Error cancelling appointment.");
+      toast.error(err?.data?.error || err?.response?.data?.error || "Error cancelling appointment.");
     } finally {
       setCancelling(false);
     }
@@ -313,7 +338,7 @@ export function AppointmentStatusSection({
                       )}
                     </div>
                   </div>
-                  <div>{getStatusBadge(result.status)}</div>
+                  <div>{getStatusBadge(result.status)}{result.checkedInAt && (result.status === "PENDING" || result.status === "CONFIRMED") && " · Checked in"}</div>
                 </div>
 
                 {/* Live OPD Queue Tracker Banner */}
@@ -425,7 +450,7 @@ export function AppointmentStatusSection({
                 )}
                 {!foundByPhone && (result.status === "PENDING" || result.status === "CONFIRMED") && (
                   <div className={cn("pt-4 border-t", isDark ? "border-slate-700" : "border-slate-200")}>
-                    {!showConfirmCancel ? (
+                    {confirmCancelId !== result.appointmentId ? (
                       <div
                         className={cn(
                           "flex flex-col sm:flex-row sm:items-center justify-between gap-3 border rounded-xl p-3.5 sm:p-4 transition-colors",
@@ -438,7 +463,7 @@ export function AppointmentStatusSection({
                         </div>
                         <button
                           type="button"
-                          onClick={() => setShowConfirmCancel(true)}
+                          onClick={() => setConfirmCancelId(result.appointmentId)}
                           className={cn(
                             "inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all border shrink-0",
                             isDark
@@ -474,7 +499,7 @@ export function AppointmentStatusSection({
                           <button
                             type="button"
                             disabled={cancelling}
-                            onClick={() => setShowConfirmCancel(false)}
+                            onClick={() => setConfirmCancelId(null)}
                             className={cn(
                               "px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors border",
                               isDark
@@ -487,7 +512,7 @@ export function AppointmentStatusSection({
                           <button
                             type="button"
                             disabled={cancelling}
-                            onClick={handleCancelAppointment}
+                            onClick={() => handleCancelAppointment(result.appointmentId)}
                             className="px-3.5 py-1.5 rounded-lg text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 shadow-sm transition-colors inline-flex items-center gap-1.5 disabled:opacity-50"
                           >
                             {cancelling ? (

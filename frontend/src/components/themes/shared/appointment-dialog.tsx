@@ -15,6 +15,7 @@ import { Label } from "@/components/ui/label";
 import { PhoneInput } from "@/components/ui/phone-input";
 import { CalendarPicker } from "@/components/ui/calendar-picker";
 import { Phone, MessageSquare, CheckCircle2, AlertCircle, Calendar, Copy, Check, Stethoscope, Clock } from "lucide-react";
+import {useVisitReceipt} from "@/lib/appointment-receipt";
 import { apiClient } from "@/lib/api-client";
 import { toast } from "sonner";
 import {
@@ -22,7 +23,7 @@ import {
   validateAppointmentBookingDate,
   BookingDayOption,
 } from "@/lib/appointment-schedule";
-import { fetchDoctorLiveSlots, LiveSlotOption, formatSlotSelectLabel } from "@/lib/appointment-slots";
+import { useConsultationTimes, formatSlotSelectLabel } from "@/lib/appointment-slots";
 import { cn } from "@/lib/utils";
 import { useWebsiteThemeMode } from "./website-mode-context";
 import { resolveThemePalette } from "@/lib/theme-palettes";
@@ -82,8 +83,10 @@ export function AppointmentDialog({
   const [bookedTokenNumber, setBookedTokenNumber] = React.useState<number | null>(null);
   const [bookedTimeSlot, setBookedTimeSlot] = React.useState<string>("");
   const [selectedTimeSlot, setSelectedTimeSlot] = React.useState<string>("");
-  const [liveSlots, setLiveSlots] = React.useState<LiveSlotOption[]>([]);
-  const [slotsLoading, setSlotsLoading] = React.useState(false);
+
+  const [receipt,setReceipt]=React.useState<{ticket:string;doctor:string}>();
+  const live=useVisitReceipt(receipt?.ticket,receipt?.doctor,submitted && isOpen);
+
   const [copiedId, setCopiedId] = React.useState(false);
 
   const handleCopyId = async () => {
@@ -115,10 +118,11 @@ export function AppointmentDialog({
 
   const targetEntityName = doctorName ? `Dr. ${doctorName}` : organizationName;
 
+  const {times:openTimes,loading:slotsLoading,days}=useConsultationTimes(isOpen&&!submitted, selectedDoctorId || doctorId,organizationId,preferredDate,setSelectedTimeSlot);
   // Compute 4-day window (Today + next 3 days) with schedule check
   const bookingDays: BookingDayOption[] = React.useMemo(() => {
-    return getBookingWindowDays(consultationHours, weeklyOff);
-  }, [consultationHours, weeklyOff]);
+    return days ?? getBookingWindowDays(consultationHours, weeklyOff);
+  }, [days, consultationHours, weeklyOff]);
 
   const minBookingDate = bookingDays[0]?.dateStr || "";
   const maxBookingDate = bookingDays[bookingDays.length - 1]?.dateStr || "";
@@ -141,49 +145,65 @@ export function AppointmentDialog({
     }
   }, [isOpen, selectedDoctorId, doctorDirectory]);
 
-  // Fetch doctor's live open slots + remaining seat capacity when modal/doctor/date changes
-  React.useEffect(() => {
-    if (!isOpen || !preferredDate) return;
-    const effectiveDocId = selectedDoctorId || doctorId;
-    if (!effectiveDocId && !organizationId) return;
-    let cancelled = false;
-    setSlotsLoading(true);
-    fetchDoctorLiveSlots({
-      doctorId: effectiveDocId || undefined,
-      organizationId: organizationId || undefined,
-      date: preferredDate,
-    })
-      .then((res) => {
-        if (cancelled) return;
-        const list = res?.slots || [];
-        setLiveSlots(list);
-        const firstAvailable = list.find((s) => !s.isFull && !s.isPast);
-        if (firstAvailable) {
-          setSelectedTimeSlot(firstAvailable.displayLabel);
-        } else if (list[0]) {
-          setSelectedTimeSlot(list[0].displayLabel);
+  const [hold,setHold]=React.useState<{key:string;until:number;time:import("@/lib/appointment-slots").LiveSlotOption;fingerprint:string}|null>(null);
+  const [remaining,setRemaining]=React.useState(120);
+  const signature=JSON.stringify([selectedDoctorId,doctorId,organizationId,patientName,patientAge,patientPhone,notes,preferredDate,selectedTimeSlot]);
+  React.useEffect(()=>{
+    if(hold && (!isOpen || hold.fingerprint!==signature))setHold(null);
+  },[isOpen,hold,signature]);
+  React.useEffect(()=>{
+    if(!hold)return;
+    const releaseHoldOnExit = () => {
+      const apiBase = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000/api/v1").replace(/\/+$/, "");
+      const url = `${apiBase}/appointments/release-hold`;
+      const payload = JSON.stringify({ key: hold.key });
+      try {
+        if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+          const blob = new Blob([payload], { type: "application/json" });
+          navigator.sendBeacon(url, blob);
         } else {
-          setSelectedTimeSlot("");
+          void fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: payload,
+            keepalive: true,
+          });
         }
-      })
-      .finally(() => {
-        if (!cancelled) setSlotsLoading(false);
-      });
-    return () => {
-      cancelled = true;
+      } catch {
+        // Best-effort hold release on tab close
+      }
     };
-  }, [isOpen, preferredDate, selectedDoctorId, doctorId, organizationId]);
+    window.addEventListener("pagehide", releaseHoldOnExit);
+    window.addEventListener("beforeunload", releaseHoldOnExit);
+    const interval=setInterval(()=>{
+      const seconds=Math.ceil((hold.until-Date.now())/1000);
+      setRemaining(seconds);
+      if(seconds<=0){setHold(null);toast.error("Reservation expired. Select an available time again.");}
+    },500);
+    return ()=>{
+      window.removeEventListener("pagehide", releaseHoldOnExit);
+      window.removeEventListener("beforeunload", releaseHoldOnExit);
+      clearInterval(interval);
+      void apiClient.post("/appointments/release-hold",{key:hold.key}).catch(()=>{});
+    };
+  },[hold]);
+  const liveSlots=hold && !openTimes.some(s=>s.displayLabel===hold.time.displayLabel) ? [hold.time,...openTimes] : openTimes;
+  const chosenTime=liveSlots.find(s=>s.displayLabel===selectedTimeSlot);
 
   // Real-time validation for selected date
   const dateValidation = React.useMemo(() => {
     if (!preferredDate) return null;
+    if (days) {
+      const day=days.find(d=>d.dateStr===preferredDate);
+      return {isValid:!!day?.isOpen,errorMessage:day?.closedReason || "Please select an open date."};
+    }
     return validateAppointmentBookingDate(
       preferredDate,
       consultationHours,
       weeklyOff,
       targetEntityName
     );
-  }, [preferredDate, consultationHours, weeklyOff, targetEntityName]);
+  }, [preferredDate, days, consultationHours, weeklyOff, targetEntityName]);
 
   const handleWhatsAppDirect = () => {
     if (!cleanPhone) {
@@ -212,12 +232,13 @@ export function AppointmentDialog({
 
   const handleClose = () => {
     setSubmitted(false);
+    setReceipt(undefined);
     setIsOpen(false);
     setBookedAppointmentId(null);
     setBookedTokenNumber(null);
     setBookedTimeSlot("");
     setSelectedTimeSlot("");
-    setLiveSlots([]);
+
     setPatientName("");
     setPatientAge("");
     setPatientPhone("");
@@ -247,7 +268,7 @@ export function AppointmentDialog({
       return;
     }
 
-    const check = validateAppointmentBookingDate(
+    const check = dateValidation ?? validateAppointmentBookingDate(
       preferredDate,
       consultationHours,
       weeklyOff,
@@ -267,28 +288,37 @@ export function AppointmentDialog({
       toast.error("Selected time slot is FULL. Please choose another available slot or date.");
       return;
     }
-    if (liveSlots.length > 0 && !selectedTimeSlot) {
+    if (!chosenTime?.scheduledStart) {
       toast.error("Please select an available consultation time slot.");
       return;
     }
 
     setIsSubmitting(true);
     try {
-      const res: any = await apiClient.post("/appointments", {
+      const booking={
         doctorId: selectedDoctorId || doctorId || undefined,
         organizationId: organizationId || undefined,
         patientName: patientName.trim(),
         patientAge: parsedAge,
         patientPhone: patientPhone.trim(),
         appointmentDate: new Date(preferredDate),
-        timeSlot: selectedTimeSlot || "Regular Consultation",
+        timeSlot: chosenTime.sessionLabel, scheduledStart: chosenTime.scheduledStart,
         notes: notes.trim(),
         source: "WEBSITE_FORM",
-      });
+      };
+      if(!hold || hold.fingerprint!==signature){
+        const lease=await apiClient.post<{key:string}>("/appointments/hold",booking);
+        setRemaining(120);
+        setHold({key:lease.key,until:Date.now()+120000,time:chosenTime,fingerprint:signature});
+        return;
+      }
+      const res:any=await apiClient.post("/appointments",{...booking,formHold:hold.key});
+      setHold(null);
 
       const genId = res?.data?.appointmentId || res?.data?.appointment?.appointmentId;
       const genToken = res?.data?.tokenNumber ?? res?.data?.appointment?.tokenNumber;
-      const resSlot = res?.data?.timeSlot || selectedTimeSlot;
+      const resSlot = res?.data?.scheduledTime || res?.data?.timeSlot || selectedTimeSlot;
+      if (!genId) throw new Error("Booking could not be verified. Check appointment status before retrying.");
       if (genId) {
         setBookedAppointmentId(genId);
       }
@@ -298,11 +328,13 @@ export function AppointmentDialog({
       if (resSlot) {
         setBookedTimeSlot(resSlot);
       }
+      if(res.data?.liveTicket)setReceipt({ticket:res.data.liveTicket,doctor:res.data.liveDoctor});
       setSubmitted(true);
       toast.success(
         `Appointment booked!${typeof genToken === "number" ? ` Token #${genToken}` : ""}`
       );
     } catch (err: unknown) {
+      if((err as any)?.status===409) setHold(null);
       const msg = err instanceof Error ? err.message : "Failed to book appointment. Please try again.";
       toast.error(msg);
     } finally {
@@ -431,10 +463,10 @@ export function AppointmentDialog({
             />
             <div className="space-y-1.5">
               <h3 className={cn("text-xl font-bold", isDark ? "text-white" : "text-slate-900")}>
-                Appointment Booked!
+                {live && live.status!=="PENDING" ? "Appointment · "+live.status.replaceAll("_"," ") : "Appointment Booked!"}
               </h3>
               <p className={cn("text-xs max-w-md mx-auto", isDark ? "text-slate-300" : "text-slate-600")}>
-                Our clinical coordinator will contact you at {patientPhone} for confirmation.
+                {live?.queueInfo.queueMessage || "Save your appointment ID to check your status."}
               </p>
             </div>
 
@@ -476,7 +508,7 @@ export function AppointmentDialog({
                         )}
                       >
                         <Clock className="h-3 w-3" />
-                        {bookedTimeSlot}
+                        {preferredDate} · {bookedTimeSlot} IST
                       </span>
                     )}
                   </div>
@@ -810,7 +842,7 @@ export function AppointmentDialog({
                   {liveSlots.length > 0 ? (
                     <select
                       id="appointment-slot-select"
-                      value={selectedTimeSlot}
+                      value={chosenTime?.displayLabel || ""}
                       onChange={(e) => setSelectedTimeSlot(e.target.value)}
                       className={cn(
                         "w-full rounded-xl border text-xs sm:text-sm px-3 h-10 outline-hidden transition-all shadow-2xs font-medium cursor-pointer",
@@ -823,6 +855,7 @@ export function AppointmentDialog({
                       }}
                       required
                     >
+                      <option value="" disabled>{selectedTimeSlot && !chosenTime ? "Time no longer available. Choose another" : "Select a 12-minute visit (IST)"}</option>
                       {liveSlots.map((sl) => (
                         <option
                           key={sl.slotKey}
@@ -841,7 +874,7 @@ export function AppointmentDialog({
                         isDark ? "border-white/10 text-slate-300" : "border-slate-200 text-slate-600 bg-slate-50"
                       )}
                     >
-                      {slotsLoading ? "Loading consultation slots..." : "Regular Consultation"}
+                      {slotsLoading ? "Loading consultation slots..." : "No 12-minute openings. Choose another day."}
                     </div>
                   )}
                 </div>
@@ -862,9 +895,13 @@ export function AppointmentDialog({
                 />
               </div>
 
+              {hold && <div className="rounded-xl border p-3 text-sm" aria-live="polite">
+                <strong>{patientName} · {preferredDate} · {hold.time.displayLabel} IST</strong>
+                <p className="text-xs">Held for {remaining}s. Please arrive 10 minutes early. The live queue may run late.</p>
+              </div>}
               <Button
                 type="submit"
-                disabled={isSubmitting || Boolean(dateValidation && !dateValidation.isValid)}
+                disabled={isSubmitting || !chosenTime || Boolean(dateValidation && !dateValidation.isValid)}
                 className="w-full mt-1.5 sm:mt-2 h-9.5 sm:h-10 rounded-xl font-bold text-xs sm:text-sm text-white shadow-md hover:shadow-lg transition-all"
                 style={{
                   backgroundColor: theme.primary,
@@ -876,7 +913,7 @@ export function AppointmentDialog({
                   (e.currentTarget as HTMLElement).style.backgroundColor = theme.primary;
                 }}
               >
-                {isSubmitting ? "Booking Appointment..." : "Confirm & Book Appointment"}
+                {isSubmitting ? "Please wait…" : hold ? "Confirm & Book Appointment" : "Review & hold time for 2 minutes"}
               </Button>
             </form>
           </div>

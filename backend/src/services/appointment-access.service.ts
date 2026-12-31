@@ -8,6 +8,19 @@ import { getISTDateParts } from "./appointment-schedule.service";
 import { AppointmentBookingService } from "./appointment-booking.service";
 import { logAuditEvent } from "./audit.service";
 
+export function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function normalizeMobile10(raw?: string | number | null): string {
+  const digits = String(raw ?? "").replace(/\D/g, "").replace(/^(?:0|91)(?=\d{10}$)/, "");
+  return /^\d{10}$/.test(digits) ? digits : "";
+}
+
+function buildPhoneRegex(phone10: string): string {
+  return "^\\D*(?:0|91)?\\D*" + phone10.split("").join("\\D*") + "\\D*$";
+}
+
 /**
  * The only door to an appointment for someone who is not signed in. The ID says
  * which appointment, the mobile number proves whose it is. Used by the website
@@ -87,12 +100,14 @@ export async function verifyPatientAccess(params: {
   return { ok: true, appointment };
 }
 
-export type SearchResult = { ok: true; by: "ID" | "PHONE"; appointments: IAppointment[] } | { ok: false; code: AccessFailure | "NO_VISIT" };
+export type SearchResult =
+  | { ok: true; by: "ID" | "PHONE"; appointments: IAppointment[] }
+  | { ok: false; code: AccessFailure | "NO_VISIT" };
 
 /**
  * Website status form: the ID or the full mobile number is enough to READ a status.
  * - A DZ ID is random, so knowing it is proof. Older IDs can be guessed and still need the number.
- * - A mobile number may be known to others. The owner accepts that it opens the visits from today on.
+ * - A mobile number opens the visits from today onwards (rate-limited per IP).
  */
 export async function findForStatusForm(params: {
   appointmentId?: string; phone?: string; scope: Record<string, unknown>; ip?: string;
@@ -112,14 +127,23 @@ export async function findForStatusForm(params: {
     if (ipKey) await AppointmentAccessAttempt.updateOne({ _id: ipKey, count: { $gt: 0 } }, { $inc: { count: -1 } });
     return { ok: true, by: "ID", appointments: [appointment] };
   }
-  const digits = phone.replace(/\D/g, "").replace(/^(?:0|91)(?=\d{10}$)/, "");
-  if (digits.length !== 10) return { ok: false, code: "PHONE_REQUIRED" };
-  if (params.ip && !(await reserveAttempt(attemptKey("tel", params.ip), MAX_PHONE_SEARCHES_PER_IP))) return { ok: false, code: "LOCKED" };
+  const digits = normalizeMobile10(phone);
+  if (!digits) return { ok: false, code: "PHONE_REQUIRED" };
+  if (params.ip && !(await reserveAttempt(attemptKey("tel", params.ip), MAX_PHONE_SEARCHES_PER_IP))) {
+    return { ok: false, code: "LOCKED" };
+  }
   // Numbers are stored as typed, for example "+91 98765 43210".
-  const appointments = await Appointment.find({ $and: [params.scope, {
-    patientPhone: { $regex: "^\\D*(?:0|91)?\\D*" + digits.split("").join("\\D*") + "\\D*$" },
-    appointmentDate: { $gte: new Date(getISTDateParts().dateStr + "T00:00:00.000Z") },
-  }] }).sort({ appointmentDate: 1, createdAt: 1 }).limit(MAX_PHONE_RESULTS);
+  const appointments = await Appointment.find({
+    $and: [
+      params.scope,
+      {
+        patientPhone: { $regex: buildPhoneRegex(digits) },
+        appointmentDate: { $gte: new Date(getISTDateParts().dateStr + "T00:00:00.000Z") },
+      },
+    ],
+  })
+    .sort({ appointmentDate: 1, createdAt: 1 })
+    .limit(MAX_PHONE_RESULTS);
   return appointments.length ? { ok: true, by: "PHONE", appointments } : { ok: false, code: "NO_VISIT" };
 }
 

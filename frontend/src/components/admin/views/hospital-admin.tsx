@@ -32,7 +32,7 @@ import {
 import { cn } from "@/lib/utils";
 import { AdminShell, NavItem } from "../admin-shell";
 import { LiveOpdQueueCard } from "../live-opd-queue-card";
-import { fetchDoctorLiveSlots, LiveSlotOption, formatSlotSelectLabel } from "@/lib/appointment-slots";
+import { useConsultationTimes, formatSlotSelectLabel } from "@/lib/appointment-slots";
 import { ClinicQrCard } from "../clinic-qr-dialog";
 import { Card, CardHeader, CardTitle, CardContent, CardDescription, CardFooter } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -137,6 +137,7 @@ export interface AppointmentItem {
   patientAge?: number;
   patientPhone: string;
   appointmentDate: string;
+  checkedInAt?: string;
   timeSlot: string;
   status: "PENDING" | "CONFIRMED" | "CANCELLED" | "COMPLETED" | "PATIENT_NOT_COME";
   notes?: string;
@@ -165,7 +166,6 @@ export function HospitalAdmin({
   onAddDoctor,
   onUpdateDoctor,
   onToggleDoctorStatus,
-  onUpdateAppointmentStatus,
   onLogout,
 }: HospitalAdminProps) {
   // Suppress unused param if not referenced yet
@@ -338,7 +338,7 @@ export function HospitalAdmin({
   }, [initialHospital]);
 
   const [queueRefreshTick, setQueueRefreshTick] = React.useState(0);
-  const [liveSlots, setLiveSlots] = React.useState<LiveSlotOption[]>([]);
+
 
   const handleApptStatusChange = async (id: string, status: string) => {
     try {
@@ -347,10 +347,9 @@ export function HospitalAdmin({
         prev.map((a) => (a.id === id ? { ...a, status: status as AppointmentItem["status"] } : a))
       );
       setQueueRefreshTick((t) => t + 1);
+      window.dispatchEvent(new Event("doczeno-visits"));
       toast.success(`Appointment status updated to ${status === "PATIENT_NOT_COME" ? "Patient Not Come" : status}`);
-      if (onUpdateAppointmentStatus) {
-        await onUpdateAppointmentStatus(id, status);
-      }
+
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to update status";
       toast.error(msg);
@@ -367,6 +366,7 @@ export function HospitalAdmin({
       await apiClient.delete(`/appointments/${deleteApptId}`);
       setAppointments((prev) => prev.filter((a) => a.id !== deleteApptId));
       setQueueRefreshTick((t) => t + 1);
+      window.dispatchEvent(new Event("doczeno-visits"));
       toast.success("Appointment permanently deleted from database");
       setDeleteApptId(null);
     } catch (err: unknown) {
@@ -521,8 +521,10 @@ export function HospitalAdmin({
   const [bookName, setBookName] = React.useState("");
   const [bookAge, setBookAge] = React.useState("");
   const [bookPhone, setBookPhone] = React.useState("");
-  const [bookDate, setBookDate] = React.useState(() => new Date().toISOString().split("T")[0]);
-  const [bookSlot, setBookSlot] = React.useState("Regular Consultation");
+  const [bookDate, setBookDate] = React.useState(() =>
+    new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" })
+  );
+  const [bookSlot, setBookSlot] = React.useState("");
   const [bookNotes, setBookNotes] = React.useState("");
   const [isBookingSubmitting, setIsBookingSubmitting] = React.useState(false);
 
@@ -534,27 +536,9 @@ export function HospitalAdmin({
   }, [bookModalOpen, bookDoctorId, doctors]);
 
   // Fetch selected doctor's live open slots for the chosen date
-  React.useEffect(() => {
-    if (!bookModalOpen || !bookDate) return;
-    const docId = bookDoctorId || doctors[0]?.id;
-    if (!docId) return;
-    let cancelled = false;
-    fetchDoctorLiveSlots({
-      doctorId: docId,
-      organizationId: hospital.id,
-      date: bookDate,
-    }).then((res) => {
-      if (cancelled || !res) return;
-      setLiveSlots(res.slots || []);
-      const firstOpen = res.slots.find((s) => !s.isFull) || res.slots[0];
-      if (firstOpen) {
-        setBookSlot(firstOpen.displayLabel);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [bookModalOpen, bookDoctorId, bookDate, doctors, hospital.id]);
+  const {times:liveSlots,loading:loadingTimes}=useConsultationTimes(bookModalOpen,bookDoctorId,hospital.id,bookDate,setBookSlot);
+  const chosenTime=liveSlots.find(s=>s.displayLabel===bookSlot);
+
 
   const handleAdminBookHospitalAppointment = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -568,6 +552,7 @@ export function HospitalAdmin({
       return;
     }
 
+    if(!chosenTime?.scheduledStart){toast.error("Please select an available consultation time.");return;}
     setIsBookingSubmitting(true);
     try {
       const res: any = await apiClient.post("/appointments", {
@@ -577,7 +562,7 @@ export function HospitalAdmin({
         patientAge: Number(bookAge) || 30,
         patientPhone: bookPhone.trim(),
         appointmentDate: new Date(bookDate),
-        timeSlot: bookSlot,
+        timeSlot: chosenTime.sessionLabel, scheduledStart:chosenTime.scheduledStart,
         notes: bookNotes.trim() || "Hospital walk-in appointment",
         source: "SLUG_ADMIN",
       });
@@ -585,7 +570,7 @@ export function HospitalAdmin({
       const newAppt = res?.data?.appointment || res?.data;
       const genId = res?.data?.appointmentId || newAppt?.appointmentId;
       const genToken = res?.data?.tokenNumber ?? newAppt?.tokenNumber;
-      const resolvedSlot = res?.data?.timeSlot || bookSlot;
+      const resolvedSlot = res?.data?.scheduledTime || res?.data?.timeSlot || bookSlot;
       if (newAppt) {
         setAppointments((prev) => [
           {
@@ -606,6 +591,7 @@ export function HospitalAdmin({
         ]);
       }
       setQueueRefreshTick((t) => t + 1);
+      window.dispatchEvent(new Event("doczeno-visits"));
       toast.success(
         `Appointment booked! ID: ${genId || ""}${typeof genToken === "number" ? ` • Token #${genToken}` : ""}`
       );
@@ -733,6 +719,15 @@ export function HospitalAdmin({
         headerClassName: "text-right",
         cell: (appt) => (
           <div className="flex items-center justify-end gap-1 whitespace-nowrap">
+            {["PENDING","CONFIRMED"].includes(appt.status) && appt.appointmentDate?.slice(0,10)===new Date().toLocaleDateString("en-CA",{timeZone:"Asia/Kolkata"}) && (
+              <Button size="sm" variant="outline" className="h-7 px-2 text-[11px]" disabled={!!appt.checkedInAt}
+                onClick={async()=>{try {
+                  await apiClient.patch("/appointments/"+appt.id+"/status",{status:"CHECKED_IN"});
+                  window.dispatchEvent(new Event("doczeno-visits"));
+                } catch(e){toast.error(e instanceof Error?e.message:"Check-in failed");}}}>
+                {appt.checkedInAt?"Checked in":"Check in"}
+              </Button>
+            )}
             {appt.status === "CANCELLED" ? (
               <span className="inline-flex items-center text-[10px] text-rose-600 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded font-medium mr-1">
                 Cancelled
@@ -749,7 +744,7 @@ export function HospitalAdmin({
                     Completed
                   </Button>
                 )}
-                {appt.status !== "PATIENT_NOT_COME" && (
+                {appt.status !== "PATIENT_NOT_COME" ? (
                   <Button
                     size="sm"
                     variant="outline"
@@ -757,6 +752,15 @@ export function HospitalAdmin({
                     onClick={() => handleApptStatusChange(appt.id, "PATIENT_NOT_COME")}
                   >
                     Not Come
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2 text-[11px] text-emerald-700 border-emerald-200 hover:bg-emerald-50"
+                    onClick={() => handleApptStatusChange(appt.id, "CONFIRMED")}
+                  >
+                    Restore
                   </Button>
                 )}
                 {appt.status !== "COMPLETED" && (
@@ -851,9 +855,7 @@ export function HospitalAdmin({
 
   const handleCreateDoctorSubmit = async () => {
     if (!newDoctor.doctorName || !newDoctor.email || !newDoctor.degree) return;
-    const docSlug = newDoctor.slug
-      ? newDoctor.slug.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "")
-      : newDoctor.doctorName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
+    const docSlug = `dr-${(newDoctor.slug || newDoctor.doctorName).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "").replace(/^dr-/, "")}`;
 
     const docToCreate = {
       ...newDoctor,
@@ -1818,31 +1820,7 @@ export function HospitalAdmin({
               specialization: d.specialization,
             }))}
             refreshTrigger={queueRefreshTick}
-            onQueueAdvanced={async () => {
-              try {
-                const res = await apiClient.get<{ success: boolean; data?: { appointments?: any[] } }>("/appointments");
-                if (res?.success && res.data?.appointments) {
-                  setAppointments(
-                    res.data.appointments.map((a: any) => ({
-                      id: a._id || a.id,
-                      appointmentId: a.appointmentId || "",
-                      tokenNumber: typeof a.tokenNumber === "number" ? a.tokenNumber : undefined,
-                      source: a.source || "WEBSITE_FORM",
-                      patientName: a.patientName,
-                      patientPhone: a.patientPhone,
-                      patientAge: a.patientAge,
-                      notes: a.notes,
-                      appointmentDate: a.appointmentDate ? (new Date(a.appointmentDate).toISOString().split("T")[0] || "") : "",
-                      timeSlot: a.timeSlot || "Regular Consultation",
-                      status: a.status,
-                      doctorName: a.doctorId?.doctorName || "",
-                    }))
-                  );
-                }
-              } catch {
-                // Keep existing state
-              }
-            }}
+            onQueueAdvanced={() => window.dispatchEvent(new Event("doczeno-visits"))}
           />
           <Card className="bg-white border-slate-200">
           <CardHeader className="border-b border-slate-100 pb-4 flex flex-row items-center justify-between gap-4">
@@ -1961,23 +1939,12 @@ export function HospitalAdmin({
               <div className="space-y-1">
                 <label className="text-xs font-semibold text-slate-700">Time Slot *</label>
                 <select
-                  value={bookSlot}
+                  value={chosenTime?.displayLabel || ""}
                   onChange={(e) => setBookSlot(e.target.value)}
                   className="w-full h-9 rounded-md border border-slate-200 bg-white px-3 text-xs text-slate-800 outline-none focus:border-[#1a76d1]"
                 >
-                  {liveSlots.length > 0 ? (
-                    liveSlots.map((sl) => (
-                      <option key={sl.slotKey} value={sl.displayLabel} disabled={sl.isFull}>
-                        {formatSlotSelectLabel(sl)}
-                      </option>
-                    ))
-                  ) : (
-                    <>
-                      <option value="Morning (09:00 AM - 01:00 PM)">Morning (09:00 AM - 01:00 PM)</option>
-                      <option value="Evening (05:00 PM - 08:00 PM)">Evening (05:00 PM - 08:00 PM)</option>
-                      <option value="Regular Consultation">Regular Consultation</option>
-                    </>
-                  )}
+                  <option value="" disabled>{loadingTimes ? "Checking availability…" : !liveSlots.length ? "No available times" : bookSlot && !chosenTime ? "Time taken. Select another" : "Select a 12-minute visit (IST)"}</option>
+                  {liveSlots.map(sl=><option key={sl.slotKey} value={sl.displayLabel}>{formatSlotSelectLabel(sl)}</option>)}
                 </select>
               </div>
             </div>
@@ -2248,7 +2215,7 @@ export function HospitalAdmin({
                 hint={
                   hospitalSlugValue
                     ? `Your new hospital website address will be: /${hospitalSlugValue}`
-                    : "Only lowercase alphanumeric characters and single hyphens. Enter a new slug to change your URL."
+                    : "Lowercase letters, numbers and single hyphens. The old link stops working after the change."
                 }
                 required={false}
               />

@@ -283,7 +283,7 @@ describe("Natural conversations", () => {
     expect(saved?.notes).toContain("6 months");
   });
 
-  it("does not offer a slot that has ended, online or in chat, but lets the clinic add a walk-in", async () => {
+  it("blocks ended sessions for website, chatbot and desk walk-ins", async () => {
     const { doctor } = await createOnlyDoctorFixture({ slug });
     const today = getTodayIstDateStr();
     vi.setSystemTime(new Date(today + "T21:00:00+05:30"));
@@ -294,10 +294,12 @@ describe("Natural conversations", () => {
       appointmentDate: today, timeSlot: "09:00 AM - 08:00 PM", notes: "rash" };
     const online = await post("/appointments", { ...body, source: "WEBSITE_FORM" });
     expect(online.status).toBe(400);
-    expect(online.body.code).toBe("SLOT_ENDED");
+    expect(online.body.code).toBe("HOLD_REQUIRED");
+    const onlineHold = await post("/appointments/hold", { ...body, source: "WEBSITE_FORM", scheduledStart: "09:00" });
+    expect(onlineHold.status).toBe(409);
     // The session is from the morning, so sign in again at 9 PM.
     const evening = AuthService.generateToken((await User.findOne({ doctorProfileId: doctor._id }))!);
-    expect((await post("/appointments", { ...body, source: "WALK_IN" }).set("Authorization", "Bearer " + evening)).status).toBe(201);
+    expect((await post("/appointments", { ...body, source: "WALK_IN" }).set("Authorization", "Bearer " + evening)).status).toBe(400);
     const slots = await request(app).get("/api/v1/appointments/slots").query({ doctorId: String(doctor._id), date: today });
     expect(slots.body.data.slots[0].isPast).toBe(true);
   });

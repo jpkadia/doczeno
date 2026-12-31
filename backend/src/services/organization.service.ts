@@ -1,9 +1,10 @@
+import {scheduleWrite} from "@/services/appointment-schedule-guard";
 import { Organization, IOrganization, Doctor, Website, Media } from "@/models";
 import { logAuditEvent } from "./audit.service";
 import { MediaService } from "./media.service";
 import { aiContentService, resolveOrganizationSpecialties } from "./ai-content.service";
 import { AuthUserPayload } from "@/types";
-import { RESERVED_SLUGS } from "@/constants/healthcare";
+import { childWebsiteSlug, isSlugTaken, parseSlug } from "./slug.service";
 import { AppError } from "@/utils/api-error";
 
 export class OrganizationService {
@@ -11,7 +12,11 @@ export class OrganizationService {
     data: Partial<IOrganization>,
     actor?: AuthUserPayload
   ): Promise<IOrganization> {
-    const org = await Organization.create(data);
+    const slug = parseSlug("HOSPITAL", data.slug || "");
+    if (await isSlugTaken("HOSPITAL", slug)) {
+      throw new AppError("This website link is already taken. Please choose another link.", 409, "SLUG_TAKEN");
+    }
+    const org = await Organization.create({ ...data, slug });
 
     if (actor) {
       await logAuditEvent({
@@ -65,20 +70,8 @@ export class OrganizationService {
     if (updateData.slug && typeof updateData.slug === "string") {
       const newSlug = updateData.slug.trim().toLowerCase().replace(/^-+|-+$/g, "");
       if (newSlug !== existingOrg.slug) {
-        if (newSlug.length < 2 || newSlug.length > 60 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(newSlug)) {
-          throw new AppError("Website link must be 2–60 lowercase letters, numbers, or single hyphens.", 400, "INVALID_SLUG");
-        }
-        if (RESERVED_SLUGS.includes(newSlug as any)) {
-          throw new AppError("This website link is reserved. Please choose another link.", 400, "RESERVED_SLUG");
-        }
-
-        const [existingOtherOrg, existingWebsite, existingDoc] = await Promise.all([
-          Organization.findOne({ slug: newSlug, _id: { $ne: existingOrg._id } }),
-          Website.findOne({ slug: newSlug, organizationId: { $ne: existingOrg._id } }),
-          Doctor.findOne({ organizationId: null, slug: newSlug }),
-        ]);
-
-        if (existingOtherOrg || existingWebsite || existingDoc) {
+        parseSlug("HOSPITAL", newSlug);
+        if (await isSlugTaken("HOSPITAL", newSlug, { excludeId: existingOrg._id })) {
           throw new AppError("This website link is already taken. Please choose another link.", 409, "SLUG_TAKEN");
         }
 
@@ -95,11 +88,13 @@ export class OrganizationService {
         for (const childDoc of childDoctors) {
           await Website.findOneAndUpdate(
             { doctorId: childDoc._id, organizationId: existingOrg._id },
-            { $set: { slug: `${newSlug}-${childDoc.slug}` } }
+            { $set: { slug: await childWebsiteSlug(newSlug, childDoc.slug, childDoc._id) } }
           );
         }
       }
     }
+
+    await MediaService.attachUpdatedPhotos(updateData, existingOrg._id, "ORGANIZATION");
 
     // Building photo replacement: Clean up old photo permanently from Cloudinary & Media collection
     if (
@@ -114,15 +109,11 @@ export class OrganizationService {
       await Media.deleteMany({ publicId: oldPublicId });
     }
 
-    if (updateData.buildingPhoto && updateData.buildingPhoto.publicId) {
-      await MediaService.markMediaAsAttached([updateData.buildingPhoto], existingOrg._id, "ORGANIZATION");
-    }
-
-    const updated = await Organization.findByIdAndUpdate(
+    const updated = await scheduleWrite("hospital",id,updateData,async()=>Organization.findByIdAndUpdate(
       id,
       { $set: updateData },
       { new: true, runValidators: true }
-    );
+    ));
 
     if (updated && incomingSpecs !== null) {
       await aiContentService.syncHospitalSpecialtiesToContent(

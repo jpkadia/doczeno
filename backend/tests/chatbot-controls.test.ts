@@ -9,9 +9,11 @@ import {
   createHospitalDoctorFixture,
   createOnlyDoctorFixture,
   getTodayIstDateStr,
+  bookWebsiteAppointment,
 } from "./helpers/fixtures";
 
 const app = createApp();
+const reqFn = (m: "get" | "post", p: string) => (m === "get" ? request(app).get(p) : request(app).post(p));
 
 describe("Public Chatbot Booking Kill-Switch & Read-Only Admin Copilot", () => {
   beforeEach(async () => {
@@ -24,7 +26,7 @@ describe("Public Chatbot Booking Kill-Switch & Read-Only Admin Copilot", () => {
     const todayStr = getTodayIstDateStr();
 
     // Pre-book one real appointment via website form
-    const bookRes = await request(app).post("/api/v1/appointments").send({
+    const bookRes = await bookWebsiteAppointment(reqFn, {
       doctorId: doctor._id.toString(),
       patientName: "Status Check Patient",
       patientAge: 29,
@@ -192,7 +194,7 @@ describe("Public Chatbot Booking Kill-Switch & Read-Only Admin Copilot", () => {
 
     // 3. Appointment booking + check-status with combined orgSlug/doctorSlug
     const todayStr = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
-    const bookRes = await request(app).post("/api/v1/appointments").send({
+    const bookRes = await bookWebsiteAppointment(reqFn, {
       doctorId: doctor._id.toString(),
       organizationId: org._id.toString(),
       patientName: "Rahul Test",
@@ -224,7 +226,7 @@ describe("Public Chatbot Booking Kill-Switch & Read-Only Admin Copilot", () => {
     const todayStr = getTodayIstDateStr();
 
     // Seed an appointment while booking is ON
-    const apptRes = await request(app).post("/api/v1/appointments").send({
+    const apptRes = await bookWebsiteAppointment(reqFn, {
       doctorId: doctor._id.toString(),
       patientName: "Asha Mehta",
       patientAge: 34,

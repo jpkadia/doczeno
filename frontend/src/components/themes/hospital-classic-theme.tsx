@@ -1,4 +1,5 @@
 "use client";
+import {watchVisits} from "@/lib/appointment-live";
 
 import * as React from "react";
 import Link from "next/link";
@@ -172,10 +173,10 @@ export function HospitalClassicTheme({ data }: HospitalClassicThemeProps) {
         .catch(() => {});
     };
     fetchLiveQueue();
-    const timer = setInterval(fetchLiveQueue, 30_000);
+    const stop=watchVisits(data.doctorId,undefined,fetchLiveQueue);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      stop();
     };
   }, [data.websiteType, data.doctorId]);
 

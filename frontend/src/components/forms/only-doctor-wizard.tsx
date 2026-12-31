@@ -115,7 +115,7 @@ export function OnlyDoctorWizard() {
     formValues,
     currentStep,
     formType: "ONLY_DOCTOR",
-    getEmail: (v) => v.email,
+    getEmail: (v) => v.adminEmail,
     getName: (v) => v.doctorName,
     hasContent: (v, step) => {
       if (step && step > 1) return true;
@@ -210,7 +210,7 @@ export function OnlyDoctorWizard() {
       }
 
       case 2: {
-        const isFieldsValid = await trigger(["email", "whatsApp", "password", "confirmPassword"]);
+        const isFieldsValid = await trigger(["email", "adminEmail", "whatsApp", "password", "confirmPassword"]);
         const pwd = formValues.password;
         const confirmPwd = formValues.confirmPassword;
 
@@ -617,11 +617,12 @@ export function OnlyDoctorWizard() {
 
                   <FormField
                     id="adminEmail"
-                    label="Administrator Login Email (Optional)"
-                    hint="Used to sign in to your admin console. Leave blank to use inquiry email."
+                    label="Administrator Login Email"
+                    required
+                    hint="Used to sign in to your admin console. The verification code is sent here."
                     error={errors.adminEmail?.message}
                   >
-                    <Input id="adminEmail" type="email" {...register("adminEmail")} placeholder="Leave blank to use inquiry email" />
+                    <Input id="adminEmail" type="email" {...register("adminEmail")} placeholder="admin@doctorclinic.com" />
                   </FormField>
                 </div>
 
@@ -973,8 +974,10 @@ export function OnlyDoctorWizard() {
                       <span className="font-medium text-foreground">{formValues.whatsApp}</span>
                     </div>
                     <div>
-                      <span className="text-muted-foreground block">Email:</span>
-                      <span className="font-medium text-foreground">{formValues.email}</span>
+                      <span className="text-muted-foreground block">Contact Email:</span>
+                      <span className="font-medium text-foreground break-all">{formValues.email}</span>
+                      <span className="text-muted-foreground block mt-1">Admin Login Email:</span>
+                      <span className="font-medium text-foreground break-all">{formValues.adminEmail}</span>
                     </div>
                     <div>
                       <span className="text-muted-foreground block">Clinic:</span>
@@ -1093,7 +1096,8 @@ export function OnlyDoctorWizard() {
       <OtpVerificationDialog
         open={showOtpDialog}
         onOpenChange={setShowOtpDialog}
-        email={formValues.email || ""}
+        email={formValues.adminEmail || ""}
+        formType="ONLY_DOCTOR"
         name={formValues.doctorName}
         onVerified={handleVerifyOtpAndPublish}
       />

@@ -86,10 +86,21 @@ mediaRouter.post(
 
 /**
  * POST /api/v1/media/delete-asset
- * Public / Authenticated: Delete a media asset from Cloudinary and clean up DB references
+ * Deletes a photo. The website forms have no login, so a photo that no website uses yet needs none;
+ * a photo of a live website needs a valid session of its own admin or the superadmin.
  */
 mediaRouter.post(
   "/delete-asset",
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+      const live = await MediaService.liveOwners(text(req.body.publicId), text(req.body.assetUrl));
+      if (live.length) return await requireAuthenticatedUser(req, res, next);
+      next();
+    } catch (error) {
+      next(error);
+    }
+  },
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const { publicId, assetUrl, skipEntityUnset } = req.body;

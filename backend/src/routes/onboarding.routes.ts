@@ -15,6 +15,14 @@ import { geminiService } from "@/services/gemini.service";
 import { UserRole, WebsiteType } from "@/types";
 import { RESERVED_SLUGS } from "@/constants/healthcare";
 import { authRateLimiter } from "@/middleware/rate-limiter";
+import { AppError } from "@/utils/api-error";
+import {
+  childWebsiteSlug,
+  doctorSlugFromName,
+  isSlugTaken,
+  parseSlug,
+  type SlugOwner,
+} from "@/services/slug.service";
 import {
   resolveDoctorByIdOrSlug,
   resolveOrganizationByIdOrSlug,
@@ -48,23 +56,53 @@ async function generateUniqueTempSlug(): Promise<string> {
   throw new Error("Failed to generate a unique temporary preview slug. Please try again.");
 }
 
-function extractPublicIds(obj: any): string[] {
-  const ids: string[] = [];
-  function recurse(val: any) {
-    if (!val || typeof val !== "object") return;
-    if (typeof val.publicId === "string" && val.publicId.trim()) {
-      ids.push(val.publicId.trim());
-    }
-    if (Array.isArray(val)) {
-      for (const item of val) recurse(item);
-    } else {
-      for (const key of Object.keys(val)) {
-        recurse(val[key]);
-      }
-    }
+const CATEGORY = {
+  ONLY_DOCTOR: { role: UserRole.ONLY_DOCTOR, name: "an individual doctor website" },
+  HOSPITAL: { role: UserRole.HOSPITAL_ADMIN, name: "a hospital or clinic website" },
+  HOSPITAL_DOCTOR: { role: UserRole.HOSPITAL_DOCTOR, name: "a hospital doctor website" },
+} as const;
+type Category = keyof typeof CATEGORY;
+
+const cleanEmail = (email: string) => email.trim().toLowerCase();
+const adminEmailTaken = (category: Category) =>
+  new AppError(
+    `This admin email already has ${CATEGORY[category].name}. Please use another admin email or log in.`,
+    409,
+    "EMAIL_ALREADY_EXISTS"
+  );
+
+/** An admin email can own one website in each category. */
+async function assertAdminEmailFree(category: Category, email: string): Promise<void> {
+  if (await User.exists({ email: cleanEmail(email), role: CATEGORY[category].role })) throw adminEmailTaken(category);
+}
+
+/** Checks a website form before publishing: a free admin email, proved with the code sent to it. */
+async function verifyAdminEmail(category: Category, email: string, otp?: string): Promise<void> {
+  await assertAdminEmailFree(category, email);
+  if (!otp) throw new AppError("Please enter the verification code sent to your admin email.", 400, "OTP_REQUIRED");
+  await OtpService.verifyOtp({ email, otp, purpose: "ONBOARDING" });
+}
+
+/**
+ * Creates the login of a new website. It never changes an existing account: that would hand the old
+ * website's login, and everything reachable with it, to the new one.
+ */
+async function createAdminLogin(
+  category: Category,
+  data: { name: string; email: string; password: string; doctorProfileId?: unknown; organizationId?: unknown }
+): Promise<any> {
+  const { password, ...account } = data;
+  const passwordHash = await AuthService.hashPassword(password);
+  try {
+    return await User.create({ ...account, email: cleanEmail(data.email), passwordHash, role: CATEGORY[category].role, isActive: true } as any);
+  } catch (error: any) {
+    throw error?.code === 11000 ? adminEmailTaken(category) : error;
   }
-  recurse(obj);
-  return Array.from(new Set(ids));
+}
+
+/** Removes what a failed form already created, newest first, so that it can simply be sent again. */
+async function rollBack(undo: Array<() => Promise<unknown>>): Promise<void> {
+  for (const step of undo.reverse()) await step().catch(() => {});
 }
 
 export const onboardingRouter = Router();
@@ -88,7 +126,7 @@ onboardingRouter.get(
 );
 
 /**
- * Public: Send OTP verification code to applicant's email
+ * Public: Send the verification code to the applicant's admin (login) email
  */
 onboardingRouter.post(
   "/send-otp",
@@ -114,6 +152,10 @@ onboardingRouter.post(
         });
         return;
       }
+
+      // Say so before sending a code, not after the visitor has typed it.
+      const formType = req.body.formType as Category;
+      if (typeof formType === "string" && Object.hasOwn(CATEGORY, formType)) await assertAdminEmailFree(formType, email);
 
       const result = await OtpService.generateAndSendOtp({
         email,
@@ -205,8 +247,8 @@ onboardingRouter.get(
   "/check-slug",
   async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const slug = typeof req.query.slug === "string" ? req.query.slug.trim().toLowerCase() : "";
-      const type = typeof req.query.type === "string" ? req.query.type : "ONLY_DOCTOR";
+      const type: SlugOwner =
+        req.query.type === "HOSPITAL" || req.query.type === "HOSPITAL_DOCTOR" ? req.query.type : "ONLY_DOCTOR";
       const rawOrgId = typeof req.query.orgId === "string" ? req.query.orgId.trim() : "";
       const rawExcludeId = typeof req.query.excludeId === "string" ? req.query.excludeId.trim() : "";
 
@@ -242,105 +284,31 @@ onboardingRouter.get(
         }
       }
 
-      if (!slug || slug.length < 2) {
-        res.status(200).json({
-          available: false,
-          error: "Slug must be at least 2 characters",
-        });
+      if (type === "HOSPITAL_DOCTOR" && !orgId) {
+        res.status(200).json({ available: false, error: "Please select a parent hospital first" });
         return;
       }
 
-      if (slug.length > 60) {
-        res.status(200).json({
-          available: false,
-          error: "Slug cannot exceed 60 characters",
-        });
+      let slug: string;
+      try {
+        slug = parseSlug(type, typeof req.query.slug === "string" ? req.query.slug : "");
+      } catch (error) {
+        res.status(200).json({ available: false, error: (error as Error).message });
         return;
       }
 
-      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
-        res.status(200).json({
-          available: false,
-          error: "Only lowercase alphanumeric characters and single hyphens are allowed",
-        });
-        return;
-      }
-
-      if (RESERVED_SLUGS.includes(slug as any)) {
-        res.status(200).json({
-          available: false,
-          error: "This URL identifier is reserved and cannot be used",
-        });
-        return;
-      }
-
-      // If child doctor of a hospital, check within that specific hospital
-      if (type === "HOSPITAL_DOCTOR") {
-        if (!orgId) {
-          res.status(200).json({
-            available: false,
-            error: "Please select a parent hospital first",
-          });
-          return;
-        }
-
-        const query: any = {
-          organizationId: orgId,
-          $or: [{ slug }, { tempSlug: slug }],
-        };
-        if (excludeId) {
-          query._id = { $ne: excludeId };
-        }
-
-        const existingDoc = await Doctor.findOne(query);
-        if (existingDoc) {
-          res.status(200).json({
-            available: false,
-            error: "This doctor URL slug is already taken in this hospital",
-          });
-          return;
-        }
-
-        res.status(200).json({
-          available: true,
-          message: "URL slug is available in this hospital",
-        });
-        return;
-      }
-
-      // Check root uniqueness across Organizations, Websites, and autonomous Doctors
-      const orgQuery: any = { slug };
-      const webQuery: any = { slug };
-      const docQuery: any = { organizationId: null, slug };
-
-      if (type === "HOSPITAL" && excludeId) {
-        const orgObjId = new mongoose.Types.ObjectId(excludeId);
-        orgQuery._id = { $ne: orgObjId };
-        webQuery.organizationId = { $ne: orgObjId };
-      } else if (type === "ONLY_DOCTOR" && excludeId) {
-        const docObjId = new mongoose.Types.ObjectId(excludeId);
-        docQuery._id = { $ne: docObjId };
-        webQuery.doctorId = { $ne: docObjId };
-      }
-
-      const [existingOrg, existingWebsite, existingDoc] = await Promise.all([
-        Organization.findOne(orgQuery),
-        Website.findOne(webQuery),
-        Doctor.findOne(docQuery),
-      ]);
-
-      if (existingOrg || existingWebsite || existingDoc) {
-        res.status(200).json({
-          available: false,
-          error: "This website URL is already taken. Please choose another.",
-        });
-        return;
-      }
-
-      res.status(200).json({
-        available: true,
-        message: "Website URL is available",
-      });
+      const inHospital = type === "HOSPITAL_DOCTOR";
+      const taken = await isSlugTaken(type, slug, { organizationId: orgId, excludeId });
+      res.status(200).json(
+        taken
+          ? {
+              available: false,
+              error: inHospital
+                ? "This doctor URL slug is already taken in this hospital"
+                : "This website URL is already taken. Please choose another.",
+            }
+          : { available: true, message: inHospital ? "URL slug is available in this hospital" : "Website URL is available" }
+      );
     } catch (error) {
       next(error);
     }
@@ -490,13 +458,7 @@ onboardingRouter.delete(
 
       // Purge media assets uploaded during this abandoned draft session
       for (const draft of draftsToDelete) {
-        if (draft.formData) {
-          const publicIds = extractPublicIds(draft.formData);
-          for (const pid of publicIds) {
-            await MediaService.deleteDraftAsset(pid).catch(() => {});
-          }
-        }
-        await OnboardingDraft.findByIdAndDelete(draft._id);
+        await MediaService.deleteDraft(draft);
       }
 
       // If client supplied any extra public IDs directly, purge those as well
@@ -524,8 +486,10 @@ onboardingRouter.delete(
 onboardingRouter.post(
   "/only-doctor",
   async (req: Request, res: Response, next: NextFunction) => {
+    const undo: Array<() => Promise<unknown>> = [];
     try {
       const validated = onlyDoctorOnboardingSchema.parse(req.body);
+      await MediaService.assertPhotosFree([validated.doctorPhoto, validated.clinicLogo, ...(validated.clinicPhotos || [])]);
 
       if (!validated.isDraft) {
         const { onboardingCategories } = await PlatformConfigService.getConfig();
@@ -541,44 +505,11 @@ onboardingRouter.post(
         }
       }
 
-      // Verify OTP if submitted during final publish
-      if (!validated.isDraft && validated.otp) {
-        await OtpService.verifyOtp({
-          email: validated.email,
-          otp: validated.otp,
-          purpose: "ONBOARDING",
-        });
-      }
-
-      // Enforce email uniqueness strictly within the ONLY_DOCTOR category
-      if (!validated.isDraft) {
-        const docEmail = validated.email.toLowerCase().trim();
-        const existingOnlyDoctorUser = await User.findOne({
-          email: docEmail,
-          role: UserRole.ONLY_DOCTOR,
-        });
-        if (existingOnlyDoctorUser) {
-          res.status(409).json({
-            success: false,
-            error: "This email address is already registered for an Only Doctor practice. Please use another email or log in.",
-            code: "EMAIL_ALREADY_EXISTS",
-          });
-          return;
-        }
-      }
+      if (!validated.isDraft) await verifyAdminEmail("ONLY_DOCTOR", validated.adminEmail, validated.otp);
 
       // Generate or validate slug
-      const slugBase =
-        validated.customSlug ||
-        `dr-${validated.doctorName.toLowerCase().replace(/[^a-z0-9]/g, "-")}`;
-      let finalSlug = slugBase;
-
-      const [existingWebsite, existingDoc, existingOrg] = await Promise.all([
-        Website.findOne({ slug: finalSlug }),
-        Doctor.findOne({ organizationId: null, slug: finalSlug }),
-        Organization.findOne({ slug: finalSlug }),
-      ]);
-      if (existingWebsite || existingDoc || existingOrg) {
+      let finalSlug = parseSlug("ONLY_DOCTOR", validated.customSlug || doctorSlugFromName(validated.doctorName));
+      if (await isSlugTaken("ONLY_DOCTOR", finalSlug)) {
         if (validated.customSlug) {
           res.status(409).json({
             success: false,
@@ -587,7 +518,7 @@ onboardingRouter.post(
           });
           return;
         }
-        finalSlug = `${slugBase}-${Math.floor(1000 + Math.random() * 9000)}`;
+        finalSlug = `${finalSlug.slice(0, 50)}-${crypto.randomInt(1000, 10000)}`;
       }
 
       const platformCfg = await PlatformConfigService.getConfig();
@@ -624,6 +555,8 @@ onboardingRouter.post(
         isAiRegenerateEnabled: defControls.isAiRegenerateEnabled,
       });
 
+      undo.push(() => Doctor.deleteOne({ _id: doctor._id }));
+
       // Create Associated Website Record
       const website = await Website.create({
         websiteType: WebsiteType.ONLY_DOCTOR,
@@ -639,50 +572,21 @@ onboardingRouter.post(
         },
       });
 
+      undo.push(() => Website.deleteOne({ _id: website._id }));
       doctor.websiteId = website._id;
       await doctor.save();
 
-      // Mark uploaded media assets as attached permanently
-      const doctorAssets = [
-        doctor.doctorPhoto,
-        doctor.clinicLogo,
-        ...(doctor.clinicPhotos || []),
-      ];
-      await MediaService.markMediaAsAttached(doctorAssets, doctor._id, "DOCTOR");
-
-      // Create or update User account for only doctor administration if password provided
+      // Create the login of this website
       let userRecord: any;
 
       if (!validated.isDraft && validated.password) {
-        const targetAdminEmail = (validated.adminEmail || validated.email).toLowerCase().trim();
-        const passwordHash = await AuthService.hashPassword(validated.password);
-
-        try {
-          userRecord = await User.create({
-            name: validated.doctorName,
-            email: targetAdminEmail,
-            passwordHash,
-            role: UserRole.ONLY_DOCTOR,
-            doctorProfileId: doctor._id,
-            isActive: true,
-          });
-        } catch (err: any) {
-          if (err?.code === 11000) {
-            userRecord = await User.findOneAndUpdate(
-              { email: targetAdminEmail, role: UserRole.ONLY_DOCTOR },
-              {
-                name: validated.doctorName,
-                passwordHash,
-                role: UserRole.ONLY_DOCTOR,
-                doctorProfileId: doctor._id,
-                isActive: true,
-              },
-              { new: true }
-            );
-          } else {
-            throw err;
-          }
-        }
+        userRecord = await createAdminLogin("ONLY_DOCTOR", {
+          name: validated.doctorName,
+          email: validated.adminEmail,
+          password: validated.password,
+          doctorProfileId: doctor._id,
+        });
+        undo.push(() => User.deleteOne({ _id: userRecord._id }));
 
         if (userRecord) {
           doctor.userId = userRecord._id;
@@ -699,8 +603,16 @@ onboardingRouter.post(
         });
       }
 
-      if (!validated.isDraft && validated.email) {
-        await OnboardingDraft.deleteMany({ formType: "ONLY_DOCTOR", email: validated.email.toLowerCase() }).catch(() => {});
+      // Mark uploaded media assets as attached permanently
+      const doctorAssets = [
+        doctor.doctorPhoto,
+        doctor.clinicLogo,
+        ...(doctor.clinicPhotos || []),
+      ];
+      await MediaService.markMediaAsAttached(doctorAssets, doctor._id, "DOCTOR");
+
+      if (!validated.isDraft) {
+        await OnboardingDraft.deleteMany({ formType: "ONLY_DOCTOR", email: cleanEmail(validated.adminEmail) }).catch(() => {});
       }
 
       const { platformDomain } = await PlatformConfigService.getConfig();
@@ -727,6 +639,7 @@ onboardingRouter.post(
         },
       });
     } catch (error) {
+      await rollBack(undo);
       next(error);
     }
   }
@@ -738,8 +651,10 @@ onboardingRouter.post(
 onboardingRouter.post(
   "/hospital",
   async (req: Request, res: Response, next: NextFunction) => {
+    const undo: Array<() => Promise<unknown>> = [];
     try {
       const validated = hospitalOnboardingSchema.parse(req.body);
+      await MediaService.assertPhotosFree([validated.logo, validated.buildingPhoto, ...(validated.galleryPhotos || [])]);
 
       if (!validated.isDraft) {
         const { onboardingCategories } = await PlatformConfigService.getConfig();
@@ -755,39 +670,10 @@ onboardingRouter.post(
         }
       }
 
-      // Verify OTP if submitted during final publish
-      if (!validated.isDraft && validated.otp) {
-        await OtpService.verifyOtp({
-          email: validated.email,
-          otp: validated.otp,
-          purpose: "ONBOARDING",
-        });
-      }
+      if (!validated.isDraft) await verifyAdminEmail("HOSPITAL", validated.adminEmail, validated.otp);
 
-      // Enforce email uniqueness strictly within the HOSPITAL_ADMIN category
-      if (!validated.isDraft) {
-        const adminEmail = (validated.adminEmail || validated.email).toLowerCase().trim();
-        const existingHospitalUser = await User.findOne({
-          email: adminEmail,
-          role: UserRole.HOSPITAL_ADMIN,
-        });
-        if (existingHospitalUser) {
-          res.status(409).json({
-            success: false,
-            error: "This email address is already registered as a Hospital/Clinic administrator. Please use another email or log in.",
-            code: "EMAIL_ALREADY_EXISTS",
-          });
-          return;
-        }
-      }
-
-      // Verify unique slug across Organization, Website, and autonomous Doctors
-      const [existingOrg, existingWebsite, existingDoc] = await Promise.all([
-        Organization.findOne({ slug: validated.slug }),
-        Website.findOne({ slug: validated.slug }),
-        Doctor.findOne({ organizationId: null, slug: validated.slug }),
-      ]);
-      if (existingOrg || existingWebsite || existingDoc) {
+      const slug = parseSlug("HOSPITAL", validated.slug);
+      if (await isSlugTaken("HOSPITAL", slug)) {
         res.status(409).json({
           success: false,
           error: "This website URL slug is already taken. Please choose another.",
@@ -830,7 +716,7 @@ onboardingRouter.post(
       const organization = await Organization.create({
         name: validated.hospitalName,
         type: validated.type,
-        slug: validated.slug,
+        slug,
         specialties: validated.specialties || [],
         about: finalAbout,
         phone: validated.phone,
@@ -855,37 +741,19 @@ onboardingRouter.post(
         isAiRegenerateEnabled: defControls.isAiRegenerateEnabled,
       });
 
-      // Create Hospital Admin User
-      const rawPassword = validated.password || validated.adminPassword || `${crypto.randomBytes(16).toString("hex")}A1!`;
-      const passwordHash = await AuthService.hashPassword(rawPassword);
-      const adminEmail = (validated.adminEmail || validated.email).toLowerCase();
+      undo.push(() => Organization.deleteOne({ _id: organization._id }));
 
+      // Create the hospital's login. A draft has no verified email yet, so it gets none.
       let adminUser: any;
-      try {
-        adminUser = await User.create({
+      const password = validated.password || validated.adminPassword;
+      if (!validated.isDraft && password) {
+        adminUser = await createAdminLogin("HOSPITAL", {
           name: validated.adminName,
-          email: adminEmail,
-          passwordHash,
-          role: UserRole.HOSPITAL_ADMIN,
+          email: validated.adminEmail,
+          password,
           organizationId: organization._id,
-          isActive: true,
         });
-      } catch (err: any) {
-        if (err?.code === 11000) {
-          adminUser = await User.findOneAndUpdate(
-            { email: adminEmail, role: UserRole.HOSPITAL_ADMIN },
-            {
-              name: validated.adminName,
-              passwordHash,
-              role: UserRole.HOSPITAL_ADMIN,
-              organizationId: organization._id,
-              isActive: true,
-            },
-            { new: true }
-          );
-        } else {
-          throw err;
-        }
+        undo.push(() => User.deleteOne({ _id: adminUser._id }));
       }
 
       // Create Hospital Website
@@ -894,7 +762,7 @@ onboardingRouter.post(
         ownerType: "ORGANIZATION",
         ownerId: organization._id,
         organizationId: organization._id,
-        slug: validated.slug,
+        slug,
         templateId: validated.selectedTheme,
         publishStatus: validated.isDraft ? "DRAFT" : "PUBLISHED",
         seoMetadata: {
@@ -921,8 +789,7 @@ onboardingRouter.post(
       });
 
       if (!validated.isDraft) {
-        const targetEmail = (validated.adminEmail || validated.email).toLowerCase();
-        await OnboardingDraft.deleteMany({ formType: "HOSPITAL", email: targetEmail }).catch(() => {});
+        await OnboardingDraft.deleteMany({ formType: "HOSPITAL", email: cleanEmail(validated.adminEmail) }).catch(() => {});
       }
 
       const { platformDomain } = await PlatformConfigService.getConfig();
@@ -937,16 +804,19 @@ onboardingRouter.post(
         data: {
           organization,
           website,
-          adminUser: {
-            id: adminUser._id,
-            email: adminUser.email,
-            role: adminUser.role,
-          },
+          adminUser: adminUser
+            ? {
+                id: adminUser._id,
+                email: adminUser.email,
+                role: adminUser.role,
+              }
+            : undefined,
           token: undefined,
           publicUrl,
         },
       });
     } catch (error) {
+      await rollBack(undo);
       next(error);
     }
   }
@@ -958,8 +828,10 @@ onboardingRouter.post(
 onboardingRouter.post(
   "/hospital-doctor",
   async (req: Request, res: Response, next: NextFunction) => {
+    const undo: Array<() => Promise<unknown>> = [];
     try {
       const validated = hospitalDoctorOnboardingSchema.parse(req.body);
+      await MediaService.assertPhotosFree([validated.doctorPhoto]);
 
       const isAdminActor = Boolean(
         req.user &&
@@ -979,30 +851,10 @@ onboardingRouter.post(
         }
       }
 
-      // Verify OTP if submitted during final publish
-      if (!validated.isDraft && validated.otp) {
-        await OtpService.verifyOtp({
-          email: validated.email,
-          otp: validated.otp,
-          purpose: "ONBOARDING",
-        });
-      }
-
-      // Enforce email uniqueness strictly within the HOSPITAL_DOCTOR category
       if (!validated.isDraft) {
-        const docEmail = validated.email.toLowerCase().trim();
-        const existingHospitalDoctorUser = await User.findOne({
-          email: docEmail,
-          role: UserRole.HOSPITAL_DOCTOR,
-        });
-        if (existingHospitalDoctorUser) {
-          res.status(409).json({
-            success: false,
-            error: "This email address is already registered as a Hospital-Affiliated Doctor. Please use another email or log in.",
-            code: "EMAIL_ALREADY_EXISTS",
-          });
-          return;
-        }
+        // A signed-in hospital admin or superadmin vouches for the doctor; everyone else proves the admin email.
+        if (isAdminActor) await assertAdminEmailFree("HOSPITAL_DOCTOR", validated.adminEmail);
+        else await verifyAdminEmail("HOSPITAL_DOCTOR", validated.adminEmail, validated.otp);
       }
 
       // 1. Re-verify organization exists and is active
@@ -1087,16 +939,8 @@ onboardingRouter.post(
       }
 
       // 3. Generate child slug: <hospital-slug>/<doctor-slug>
-      const docSlugBase =
-        validated.customSlug ||
-        `dr-${validated.doctorName.toLowerCase().replace(/[^a-z0-9]/g, "-")}`;
-      let finalDocSlug = docSlugBase;
-
-      const existingDoc = await Doctor.findOne({
-        organizationId: parentHospital._id,
-        $or: [{ slug: finalDocSlug }, { tempSlug: finalDocSlug }],
-      });
-      if (existingDoc) {
+      let finalDocSlug = parseSlug("HOSPITAL_DOCTOR", validated.customSlug || doctorSlugFromName(validated.doctorName));
+      if (await isSlugTaken("HOSPITAL_DOCTOR", finalDocSlug, { organizationId: parentHospital._id })) {
         if (validated.customSlug) {
           res.status(409).json({
             success: false,
@@ -1105,9 +949,9 @@ onboardingRouter.post(
           });
           return;
         }
-        finalDocSlug = `${docSlugBase}-${Math.floor(1000 + Math.random() * 9000)}`;
+        finalDocSlug = `${finalDocSlug.slice(0, 50)}-${crypto.randomInt(1000, 10000)}`;
       }
-      const childWebsiteSlug = `${parentHospital.slug}-${finalDocSlug}`;
+      const childWebSlug = await childWebsiteSlug(parentHospital.slug, finalDocSlug);
 
       const isCreatedByHospitalAdmin = Boolean(
         req.user &&
@@ -1159,6 +1003,8 @@ onboardingRouter.post(
           parentHospital.isAiRegenerateEnabled === true ? true : defControls.isAiRegenerateEnabled,
       });
 
+      undo.push(() => Doctor.deleteOne({ _id: doctor._id }));
+
       // 5. Create Child Website Entity
       const website = await Website.create({
         websiteType: WebsiteType.HOSPITAL_DOCTOR,
@@ -1166,7 +1012,7 @@ onboardingRouter.post(
         ownerId: doctor._id,
         doctorId: doctor._id,
         organizationId: parentHospital._id,
-        slug: childWebsiteSlug,
+        slug: childWebSlug,
         templateId: parentHospital.selectedTheme, // Inherited theme
         publishStatus: validated.isDraft ? "DRAFT" : requiresApproval ? "REVIEW" : "PUBLISHED",
         seoMetadata: {
@@ -1175,47 +1021,22 @@ onboardingRouter.post(
         },
       });
 
+      undo.push(() => Website.deleteOne({ _id: website._id }));
       doctor.websiteId = website._id;
       await doctor.save();
 
-      // Mark uploaded doctor photo as attached permanently
-      await MediaService.markMediaAsAttached([doctor.doctorPhoto], doctor._id, "DOCTOR");
-
-      // Create or update User account for affiliated doctor if password provided
+      // Create the login of this doctor
       let docUserRecord: any;
 
       if (!validated.isDraft && validated.password) {
-        const passwordHash = await AuthService.hashPassword(validated.password);
-        const targetAdminEmail = (validated.adminEmail || validated.email).toLowerCase().trim();
-
-        try {
-          docUserRecord = await User.create({
-            name: validated.doctorName,
-            email: targetAdminEmail,
-            passwordHash,
-            role: UserRole.HOSPITAL_DOCTOR,
-            organizationId: parentHospital._id,
-            doctorProfileId: doctor._id,
-            isActive: true,
-          });
-        } catch (err: any) {
-          if (err?.code === 11000) {
-            docUserRecord = await User.findOneAndUpdate(
-              { email: targetAdminEmail, role: UserRole.HOSPITAL_DOCTOR },
-              {
-                name: validated.doctorName,
-                passwordHash,
-                role: UserRole.HOSPITAL_DOCTOR,
-                organizationId: parentHospital._id,
-                doctorProfileId: doctor._id,
-                isActive: true,
-              },
-              { new: true }
-            );
-          } else {
-            throw err;
-          }
-        }
+        docUserRecord = await createAdminLogin("HOSPITAL_DOCTOR", {
+          name: validated.doctorName,
+          email: validated.adminEmail,
+          password: validated.password,
+          organizationId: parentHospital._id,
+          doctorProfileId: doctor._id,
+        });
+        undo.push(() => User.deleteOne({ _id: docUserRecord._id }));
 
         if (docUserRecord) {
           doctor.userId = docUserRecord._id;
@@ -1232,8 +1053,11 @@ onboardingRouter.post(
         });
       }
 
-      if (!validated.isDraft && validated.email) {
-        await OnboardingDraft.deleteMany({ formType: "HOSPITAL_DOCTOR", email: validated.email.toLowerCase() }).catch(() => {});
+      // Mark uploaded doctor photo as attached permanently
+      await MediaService.markMediaAsAttached([doctor.doctorPhoto], doctor._id, "DOCTOR");
+
+      if (!validated.isDraft) {
+        await OnboardingDraft.deleteMany({ formType: "HOSPITAL_DOCTOR", email: cleanEmail(validated.adminEmail) }).catch(() => {});
       }
 
       const { platformDomain } = await PlatformConfigService.getConfig();
@@ -1269,6 +1093,7 @@ onboardingRouter.post(
         },
       });
     } catch (error) {
+      await rollBack(undo);
       next(error);
     }
   }

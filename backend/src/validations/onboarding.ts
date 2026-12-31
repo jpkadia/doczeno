@@ -1,3 +1,4 @@
+import { validWeek } from "@/services/appointment-plan";
 import { z } from "zod";
 import {
   INDIA_STATES_AND_CITIES,
@@ -32,6 +33,7 @@ export function timeStringToMinutes(timeStr: string): number {
 
 export const timeSlotSchema = z
   .object({
+    maxPatients: z.number().int().nonnegative().nullable().optional(),
     startTime: z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "Start time must be in HH:MM format (24h)"),
     endTime: z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "End time must be in HH:MM format (24h)"),
   })
@@ -56,6 +58,7 @@ export const dayScheduleSchema = z.object({
 export const consultationHoursSchema = z
   .array(dayScheduleSchema)
   .min(1, "At least one day schedule is required")
+  .refine(validWeek, "Each working day must have a unique, non-overlapping schedule")
   .refine(
     (days) => {
       // For any open day, ensure at least one valid slot exists
@@ -198,7 +201,7 @@ export const onlyDoctorOnboardingSchema = z
       .max(70, "Experience cannot exceed 70 years"),
     whatsApp: phoneSchema,
     email: z.string().email("Valid email address is required"),
-    adminEmail: z.string().email("Valid admin login email is required").optional().or(z.literal("")),
+    adminEmail: z.string().email("Valid admin login email is required"),
     consultationHours: consultationHoursSchema,
     weeklyOff: z.array(z.enum(DAYS_OF_WEEK)).min(0),
     appointmentRequired: z.boolean().default(true),
@@ -293,7 +296,7 @@ export const hospitalDoctorOnboardingSchema = z
       .max(70, "Experience cannot exceed 70 years"),
     whatsApp: phoneSchema,
     email: z.string().email("Valid email address is required"),
-    adminEmail: z.string().email("Valid admin login email is required").optional().or(z.literal("")),
+    adminEmail: z.string().email("Valid admin login email is required"),
     consultationHours: consultationHoursSchema,
     weeklyOff: z.array(z.enum(DAYS_OF_WEEK)).min(0),
     appointmentRequired: z.boolean().default(true),

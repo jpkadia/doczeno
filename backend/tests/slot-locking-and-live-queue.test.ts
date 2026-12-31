@@ -9,6 +9,7 @@ import {
   createHospitalFixture,
   createHospitalDoctorFixture,
   getTodayIstDateStr,
+  bookWebsiteAppointment,
 } from "./helpers/fixtures";
 
 const app = createApp();
@@ -29,7 +30,7 @@ describe("Strict Time-Slot Capacity Locking, Token Assignment & Live OPD Queue",
       { day: "Sunday", isClosed: false, slots: [{ startTime: "09:00", endTime: "13:00", maxPatients: 3 }] },
     ]);
 
-    const { doctor } = await createOnlyDoctorFixture({ slug: "dr-slot-cap" });
+    const { doctor, token } = await createOnlyDoctorFixture({ slug: "dr-slot-cap" });
     await Doctor.findByIdAndUpdate(doctor._id, { consultationHours: schedule });
 
     const todayStr = getTodayIstDateStr();
@@ -39,6 +40,7 @@ describe("Strict Time-Slot Capacity Locking, Token Assignment & Live OPD Queue",
       Array.from({ length: 8 }, (_, idx) =>
         request(app)
           .post("/api/v1/appointments")
+          .set("Authorization", `Bearer ${token}`)
           .send({
             doctorId: doctor._id.toString(),
             patientName: `Concurrent Patient ${idx + 1}`,
@@ -47,6 +49,7 @@ describe("Strict Time-Slot Capacity Locking, Token Assignment & Live OPD Queue",
             appointmentDate: todayStr,
             timeSlot: "09:00 AM - 01:00 PM",
             notes: "Consultation",
+            source: "WALK_IN",
           })
       )
     );
@@ -94,7 +97,8 @@ describe("Strict Time-Slot Capacity Locking, Token Assignment & Live OPD Queue",
     const todayStr = getTodayIstDateStr();
 
     // 1. Fill seat 1 via Doctor direct website form
-    const form1 = await request(app).post("/api/v1/appointments").send({
+    const reqFn = (m: "get" | "post", p: string) => (m === "get" ? request(app).get(p) : request(app).post(p));
+    const form1 = await bookWebsiteAppointment(reqFn, {
       doctorId: hospDoc._id.toString(),
       patientName: "Patient A",
       patientAge: 42,
@@ -102,13 +106,12 @@ describe("Strict Time-Slot Capacity Locking, Token Assignment & Live OPD Queue",
       appointmentDate: todayStr,
       timeSlot: "10:00 AM - 01:00 PM",
       notes: "Heart checkup",
-      source: "WEBSITE_FORM",
     });
     expect(form1.status).toBe(201);
     expect(form1.body.data.tokenNumber).toBe(1);
 
     // 2. Fill seat 2 via Hospital website form -> must share same doctor's SlotCounter!
-    const form2 = await request(app).post("/api/v1/appointments").send({
+    const form2 = await bookWebsiteAppointment(reqFn, {
       doctorId: hospDoc._id.toString(),
       organizationId: org._id.toString(),
       patientName: "Patient B",
@@ -117,7 +120,6 @@ describe("Strict Time-Slot Capacity Locking, Token Assignment & Live OPD Queue",
       appointmentDate: todayStr,
       timeSlot: "Morning",
       notes: "Chest pain",
-      source: "WEBSITE_FORM",
     });
     expect(form2.status).toBe(201);
     expect(form2.body.data.tokenNumber).toBe(2);
@@ -165,7 +167,7 @@ describe("Strict Time-Slot Capacity Locking, Token Assignment & Live OPD Queue",
     // Book Tokens #1, #2, #3 (fills 3/3)
     const bookings = [];
     for (let i = 1; i <= 3; i++) {
-      const r = await request(app).post("/api/v1/appointments").send({
+      const r = await request(app).post("/api/v1/appointments").set("Authorization", `Bearer ${docToken}`).send({
         doctorId: doc._id.toString(),
         organizationId: org._id.toString(),
         patientName: `Queue Patient ${i}`,
@@ -174,13 +176,14 @@ describe("Strict Time-Slot Capacity Locking, Token Assignment & Live OPD Queue",
         appointmentDate: todayStr,
         timeSlot: "09:00 AM - 01:00 PM",
         notes: "Checkup",
+        source: "WALK_IN",
       });
       expect(r.status).toBe(201);
       bookings.push(r.body.data);
     }
 
     // Slot is full -> 4th booking fails
-    const fourthBlocked = await request(app).post("/api/v1/appointments").send({
+    const fourthBlocked = await request(app).post("/api/v1/appointments").set("Authorization", `Bearer ${docToken}`).send({
       doctorId: doc._id.toString(),
       patientName: "Queue Patient 4",
       patientAge: 30,
@@ -188,6 +191,7 @@ describe("Strict Time-Slot Capacity Locking, Token Assignment & Live OPD Queue",
       appointmentDate: todayStr,
       timeSlot: "09:00 AM - 01:00 PM",
       notes: "Checkup",
+      source: "WALK_IN",
     });
     expect(fourthBlocked.status).toBe(409);
 
@@ -199,7 +203,7 @@ describe("Strict Time-Slot Capacity Locking, Token Assignment & Live OPD Queue",
     expect(cancelRes.status).toBe(200);
 
     // Now Patient 4 can book the freed seat and receives fresh Token #4
-    const fourthBooked = await request(app).post("/api/v1/appointments").send({
+    const fourthBooked = await request(app).post("/api/v1/appointments").set("Authorization", `Bearer ${docToken}`).send({
       doctorId: doc._id.toString(),
       patientName: "Queue Patient 4",
       patientAge: 31,
@@ -207,20 +211,20 @@ describe("Strict Time-Slot Capacity Locking, Token Assignment & Live OPD Queue",
       appointmentDate: todayStr,
       timeSlot: "09:00 AM - 01:00 PM",
       notes: "Checkup",
+      source: "WALK_IN",
     });
     expect(fourthBooked.status).toBe(201);
     expect(fourthBooked.body.data.tokenNumber).toBe(4);
 
-    // Doctor calls Next Patient -> starts at Token #1, next in line skips cancelled #2 and points to #3
+    // #4 picked up the cancelled #2 time. Its receipt stays #4 but its turn precedes #3.
     const call1 = await request(app)
       .post("/api/v1/appointments/queue/next")
       .set("Authorization", `Bearer ${docToken}`)
       .send({ date: todayStr });
     expect(call1.status).toBe(200);
     expect(call1.body.data.currentServingToken).toBe(1);
-    expect(call1.body.data.nextTokenNumber).toBe(3);
+    expect(call1.body.data.nextTokenNumber).toBe(4);
 
-    // Patient 4 checks status -> Token #4 sees currently serving #1 and 1 active waiting (#3) ahead (cancelled #2 excluded!)
     const statusP4 = await request(app)
       .post("/api/v1/appointments/check-status")
       .send({
@@ -232,15 +236,15 @@ describe("Strict Time-Slot Capacity Locking, Token Assignment & Live OPD Queue",
     expect(statusP4.status).toBe(200);
     expect(statusP4.body.data.tokenNumber).toBe(4);
     expect(statusP4.body.data.queueInfo.currentServingToken).toBe(1);
-    expect(statusP4.body.data.queueInfo.patientsAhead).toBe(1); // Only Token #3 ahead!
+    expect(statusP4.body.data.queueInfo.patientsAhead).toBe(0);
+    expect(statusP4.body.data.queueInfo.isNext).toBe(true);
 
-    // Doctor advances queue again -> Token #1 completes, Now Serving becomes Token #3 (skipping cancelled #2)
     const call2 = await request(app)
       .post("/api/v1/appointments/queue/next")
       .set("Authorization", `Bearer ${docToken}`)
       .send({ date: todayStr });
     expect(call2.status).toBe(200);
-    expect(call2.body.data.currentServingToken).toBe(3);
-    expect(call2.body.data.nextTokenNumber).toBe(4);
+    expect(call2.body.data.currentServingToken).toBe(4);
+    expect(call2.body.data.nextTokenNumber).toBe(3);
   });
 });

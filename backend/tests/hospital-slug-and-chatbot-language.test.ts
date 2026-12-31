@@ -12,6 +12,7 @@ import {
   createHospitalDoctorFixture,
   createOnlyDoctorFixture,
   getTodayIstDateStr,
+  bookWebsiteAppointment,
 } from "./helpers/fixtures";
 
 const app = createApp();
@@ -52,7 +53,8 @@ describe("Hospital & Hospital-Doctor Slug/ObjectId Resolution + Strict Per-Messa
     expect(bookWithOrgSlug.body.data.tokenNumber).toBe(1);
 
     // 2. Book with combined doctor slug and org slug (both strings, no ObjectId)
-    const bookWithBothSlugs = await request(app).post("/api/v1/appointments").send({
+    const reqFn = (m: "get" | "post", p: string) => (m === "get" ? request(app).get(p) : request(app).post(p));
+    const bookWithBothSlugs = await bookWebsiteAppointment(reqFn, {
       doctorId: "zydus/dr-parth-kadiya",
       organizationId: "zydus",
       patientName: "Suresh Second",

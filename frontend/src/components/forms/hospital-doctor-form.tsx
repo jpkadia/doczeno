@@ -207,7 +207,7 @@ export function HospitalDoctorForm({
     formValues,
     currentStep,
     formType: "HOSPITAL_DOCTOR",
-    getEmail: (v) => v.email,
+    getEmail: (v) => v.adminEmail,
     getName: (v) => v.doctorName,
     hasContent: (v, step) => {
       if (step && step > 1) return true;
@@ -349,7 +349,7 @@ export function HospitalDoctorForm({
       }
 
       case 3:
-        return trigger(["email", "whatsApp"]);
+        return trigger(["email", "adminEmail", "whatsApp"]);
 
       case 4: {
         const isValid = await trigger(["consultationHours", "weeklyOff", "appointmentRequired"]);
@@ -916,8 +916,8 @@ export function HospitalDoctorForm({
                     <Input id="email" type="email" {...register("email")} placeholder="doctor@hospital.com" />
                   </FormField>
 
-                  <FormField id="adminEmail" label="Doctor Admin Login Email (Optional)" hint="Leave blank to use inquiry email" error={errors.adminEmail?.message}>
-                    <Input id="adminEmail" type="email" {...register("adminEmail")} placeholder="Leave blank to use inquiry email" />
+                  <FormField id="adminEmail" label="Doctor Admin Login Email" required hint="Used to sign in. The verification code is sent here." error={errors.adminEmail?.message}>
+                    <Input id="adminEmail" type="email" {...register("adminEmail")} placeholder="doctor.admin@hospital.com" />
                   </FormField>
                 </div>
 
@@ -1152,8 +1152,10 @@ export function HospitalDoctorForm({
                     </div>
 
                     <div>
-                      <span className="text-muted-foreground block">Email:</span>
-                      <span className="font-medium text-foreground">{formValues.email}</span>
+                      <span className="text-muted-foreground block">Contact Email:</span>
+                      <span className="font-medium text-foreground break-all">{formValues.email}</span>
+                      <span className="text-muted-foreground block mt-1">Admin Login Email:</span>
+                      <span className="font-medium text-foreground break-all">{formValues.adminEmail}</span>
                     </div>
 
                     <div>
@@ -1234,7 +1236,8 @@ export function HospitalDoctorForm({
       <OtpVerificationDialog
         open={showOtpDialog}
         onOpenChange={setShowOtpDialog}
-        email={formValues.email || ""}
+        email={formValues.adminEmail || ""}
+        formType="HOSPITAL_DOCTOR"
         name={formValues.doctorName}
         onVerified={handleVerifyOtpAndCreate}
       />

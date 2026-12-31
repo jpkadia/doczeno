@@ -6,18 +6,6 @@ import { getEnv } from "@/config/env";
 import { UserRole, AuthUserPayload } from "@/types";
 import { logAuditEvent } from "./audit.service";
 import { parseUserAgent } from "@/utils/client-info";
-import { AppError } from "@/utils/api-error";
-
-export interface RegisterUserInput {
-  email: string;
-  password: string;
-  name: string;
-  role: UserRole;
-  organizationId?: string | null;
-  doctorProfileId?: string | null;
-  ipAddress?: string;
-  userAgent?: string;
-}
 
 function createAuthError(message: string, status: number, code: string): Error & { status: number; code: string } {
   const err = new Error(message) as Error & { status: number; code: string };
@@ -103,41 +91,6 @@ export class AuthService {
     });
   }
 
-  static async register(input: RegisterUserInput): Promise<{ user: IUser; token: string }> {
-    const existing = await User.findOne({ email: input.email.toLowerCase() });
-    if (existing) {
-      throw new AppError("This email address is already registered. Please use a different email or sign in.", 409, "EMAIL_ALREADY_EXISTS");
-    }
-
-    const passwordHash = await this.hashPassword(input.password);
-
-    const user = await User.create({
-      email: input.email.toLowerCase(),
-      passwordHash,
-      name: input.name,
-      role: input.role,
-      organizationId: input.organizationId || null,
-      doctorProfileId: input.doctorProfileId || null,
-      isActive: true,
-    });
-
-    await logAuditEvent({
-      userId: user._id.toString(),
-      userEmail: user.email,
-      userRole: user.role,
-      action: "USER_REGISTERED",
-      entityType: "User",
-      entityId: user._id.toString(),
-      organizationId: user.organizationId ? user.organizationId.toString() : null,
-      doctorId: user.doctorProfileId ? user.doctorProfileId.toString() : null,
-      ipAddress: input.ipAddress,
-      userAgent: input.userAgent,
-    });
-
-    const token = this.generateToken(user);
-    return { user, token };
-  }
-
   static async login(
     email: string,
     password: string,
@@ -155,11 +108,10 @@ export class AuthService {
 
     // 1. If targetSlug is specified, strictly isolate and resolve candidates for this specific portal
     if (meta?.targetSlug) {
-      const doctorSearchSlug = meta.doctorSlug || meta.targetSlug;
-      const [doc, org] = await Promise.all([
-        Doctor.findOne({ slug: doctorSearchSlug }).select("_id slug userId organizationId").lean(),
-        Organization.findOne({ slug: meta.targetSlug }).select("_id slug status").lean(),
-      ]);
+      // The same doctor link may exist on its own and inside several hospitals.
+      const org = await Organization.findOne({ slug: meta.targetSlug }).select("_id slug status").lean();
+      const doc = await Doctor.findOne({ slug: meta.doctorSlug || meta.targetSlug, organizationId: meta.doctorSlug && org ? org._id : null })
+        .select("_id slug userId organizationId").lean();
 
       if (doc && !meta.doctorSlug && !doc.organizationId) {
         // ONLY_DOCTOR portal (e.g. /dr-parth-kadiya/admin/login)

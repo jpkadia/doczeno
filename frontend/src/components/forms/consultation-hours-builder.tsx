@@ -89,19 +89,40 @@ export function ConsultationHoursBuilder({
     onClosedDaysChange?.(updated.filter((s) => s.isClosed).map((s) => s.day));
   };
 
+  const autoLimit = (a: string, b: string) => {
+    const mins = (v: string) => {
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) return NaN;
+      return Number(v.slice(0, 2)) * 60 + Number(v.slice(3));
+    };
+    const diff = mins(b) - mins(a);
+    return Number.isFinite(diff) && diff > 0 ? Math.max(0, Math.floor((diff * 5) / 72)) : 0;
+  };
+
+  const toClock = (m: number) =>
+    `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+
   const handleAddSlot = (index: number) => {
-    const updated = [...schedules];
-    const target = updated[index];
-    if (!target || target.isClosed) return;
-    target.slots.push({ startTime: "14:00", endTime: "18:00" });
+    const updated = schedules.map((d, i) => {
+      if (i !== index || d.isClosed) return d;
+      const latestEnd = d.slots.reduce((max, s) => {
+        if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(s.endTime)) return max;
+        const m = Number(s.endTime.slice(0, 2)) * 60 + Number(s.endTime.slice(3));
+        return Math.max(max, m);
+      }, 0);
+      const startMin = latestEnd > 0 && latestEnd + 60 <= 23 * 60 + 59 ? latestEnd : 14 * 60;
+      const endMin = Math.min(23 * 60 + 59, startMin + 120);
+      return {
+        ...d,
+        slots: [...d.slots, { startTime: toClock(startMin), endTime: toClock(endMin) }],
+      };
+    });
     onChange(updated);
   };
 
   const handleRemoveSlot = (dayIndex: number, slotIndex: number) => {
-    const updated = [...schedules];
-    const target = updated[dayIndex];
-    if (!target) return;
-    target.slots.splice(slotIndex, 1);
+    const updated = schedules.map((d, i) =>
+      i === dayIndex ? { ...d, slots: d.slots.filter((_, si) => si !== slotIndex) } : d
+    );
     onChange(updated);
   };
 
@@ -111,17 +132,32 @@ export function ConsultationHoursBuilder({
     field: "startTime" | "endTime" | "maxPatients",
     val: string
   ) => {
-    const updated = [...schedules];
-    const targetDay = updated[dayIndex];
-    if (!targetDay) return;
-    const targetSlot = targetDay.slots[slotIndex];
-    if (!targetSlot) return;
-    if (field === "maxPatients") {
-      const parsed = parseInt(val, 10);
-      targetSlot.maxPatients = !val.trim() || isNaN(parsed) || parsed <= 0 ? null : Math.min(500, parsed);
-    } else {
-      targetSlot[field] = val;
-    }
+    const updated = schedules.map((d, i) => {
+      if (i !== dayIndex) return d;
+      return {
+        ...d,
+        slots: d.slots.map((slot, si) => {
+          if (si !== slotIndex) return slot;
+          if (field === "maxPatients") {
+            const parsed = parseInt(val, 10);
+            const maxAllowed = autoLimit(slot.startTime, slot.endTime);
+            return {
+              ...slot,
+              maxPatients:
+                !val.trim() || isNaN(parsed)
+                  ? null
+                  : Math.max(0, Math.min(maxAllowed, parsed)),
+            };
+          }
+          const nextSlot = { ...slot, [field]: val };
+          const nextMax = autoLimit(nextSlot.startTime, nextSlot.endTime);
+          if (nextSlot.maxPatients != null && nextSlot.maxPatients > nextMax) {
+            nextSlot.maxPatients = nextMax;
+          }
+          return nextSlot;
+        }),
+      };
+    });
     onChange(updated);
   };
 
@@ -208,7 +244,8 @@ export function ConsultationHoursBuilder({
                   </span>
                 ) : (
                   schedule.slots.map((slot, slotIndex) => {
-                    const isInvalid = slot.startTime >= slot.endTime;
+                    const limit=autoLimit(slot.startTime,slot.endTime);
+                    const isInvalid = slot.startTime >= slot.endTime || schedule.slots.some((s,i)=>i!==slotIndex && s.startTime<slot.endTime && slot.startTime<s.endTime);
 
                     return (
                       <div
@@ -238,17 +275,17 @@ export function ConsultationHoursBuilder({
                         />
 
                         {showCapacityControls && (
-                          <div className="flex items-center gap-1.5" title="Maximum patients allowed in this slot (leave blank for unlimited)">
+                          <div className="flex items-center gap-1.5" title="12 minutes per visit with catch-up time. Leave blank for automatic capacity or lower it. Zero closes bookings.">
                             <span className="text-[11px] text-muted-foreground font-medium whitespace-nowrap">
-                              Max Patients:
+                              12 min · Auto {limit} · Limit
                             </span>
                             <Input
                               type="number"
-                              min={1}
-                              max={500}
-                              placeholder="Unlimited"
+                              min={0}
+                              max={limit}
+                              placeholder={String(limit)}
                               disabled={disabled}
-                              value={slot.maxPatients ?? ""}
+                              value={slot.maxPatients==null ? "" : Math.min(limit,slot.maxPatients)}
                               onChange={(e) =>
                                 handleSlotChange(dayIndex, slotIndex, "maxPatients", e.target.value)
                               }
@@ -259,7 +296,7 @@ export function ConsultationHoursBuilder({
 
                         {isInvalid && (
                           <span className="text-[10px] text-destructive font-medium">
-                            Start must be before End
+                            Choose a valid time without overlaps
                           </span>
                         )}
 

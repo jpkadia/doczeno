@@ -1,4 +1,5 @@
 "use client";
+import {watchVisits} from "@/lib/appointment-live";
 
 import * as React from "react";
 import { Card, CardContent } from "@/components/ui/card";
@@ -9,6 +10,9 @@ import { toast } from "sonner";
 import { Activity, ArrowRight, RefreshCw, Users, CheckCircle2, XCircle } from "lucide-react";
 
 interface LiveQueueSlot {
+  paused?:boolean;
+  conflict?:boolean;
+  resumeAt?:string;
   slotKey: string;
   displayLabel: string;
   maxPatients: number | null;
@@ -67,9 +71,11 @@ export function LiveOpdQueueCard({
 
   const effectiveDoctorId = doctorId || selectedDoctorId;
 
-  const fetchQueue = React.useCallback(async () => {
+  const generation=React.useRef(0);
+  const fetchQueue = React.useCallback(async (silent=false) => {
+    const request=++generation.current;
     if (!effectiveDoctorId) return;
-    setLoading(true);
+    if(!silent)setLoading(true);
     try {
       const res = await apiClient.get<{ success: boolean; data?: LiveQueueSummary }>(
         "/appointments/queue",
@@ -80,9 +86,9 @@ export function LiveOpdQueueCard({
           },
         }
       );
-      if (res?.success && res.data) {
+      if (res?.success && res.data && request===generation.current) {
         setSummary(res.data);
-        if (!selectedSlotKey && res.data.activeSlotKey) {
+        if (selectedSlotKey && !res.data.slots.some(s=>s.slotKey===selectedSlotKey)) {
           setSelectedSlotKey(res.data.activeSlotKey);
         }
       }
@@ -94,11 +100,13 @@ export function LiveOpdQueueCard({
   }, [effectiveDoctorId, selectedSlotKey]);
 
   React.useEffect(() => {
-    fetchQueue();
-  }, [fetchQueue, refreshTrigger]);
+    void fetchQueue();
+    return effectiveDoctorId ? watchVisits(effectiveDoctorId,undefined,()=>fetchQueue(true)) : undefined;
+  }, [fetchQueue, refreshTrigger,effectiveDoctorId]);
 
   const handleCallNext = async () => {
     if (!effectiveDoctorId) return;
+    ++generation.current;
     setAdvancing(true);
     try {
       const res = await apiClient.post<{
@@ -107,7 +115,9 @@ export function LiveOpdQueueCard({
         data?: LiveQueueSummary;
       }>("/appointments/queue/next", {
         doctorId: effectiveDoctorId,
+        date: summary?.dateKey,
         slotKey: selectedSlotKey || summary?.activeSlotKey,
+        expectedToken:summary?.currentServingToken, expectedNext:summary?.nextTokenNumber,
         completeCurrent: true,
       });
 
@@ -124,9 +134,21 @@ export function LiveOpdQueueCard({
       toast.error(err instanceof Error ? err.message : "Failed to advance OPD queue");
     } finally {
       setAdvancing(false);
+      void fetchQueue(true);
     }
   };
 
+  const adjust=async(operation:"pause"|"resume"|"delay")=>{
+    if(!effectiveDoctorId || !summary)return;
+    setAdvancing(true);
+    try{
+      const res=await apiClient.post<{data:LiveQueueSummary}>("/appointments/queue/next",{
+        doctorId:effectiveDoctorId,slotKey:summary.activeSlotKey,operation,date:summary.dateKey,
+      });
+      setSummary(res.data);
+    }catch(e){toast.error(e instanceof Error?e.message:"Unable to update queue");}
+    finally{setAdvancing(false);}
+  };
   if (!effectiveDoctorId) return null;
 
   const activeSlotObj = summary?.slots.find((s) => s.slotKey === (selectedSlotKey || summary.activeSlotKey));
@@ -147,17 +169,29 @@ export function LiveOpdQueueCard({
                 </Badge>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Real-time token board &amp; slot capacity control (automatically skips cancelled appointments)
+                12 minutes per visit · Ordered by reserved time · Tokens stay with their patients
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            {activeSlotObj && <>
+              {activeSlotObj.conflict && <span className="text-xs text-red-700">Schedule conflict. Review existing visits.</span>}
+              <Button size="sm" variant="outline" disabled={advancing} onClick={()=>adjust(activeSlotObj.paused?"resume":"pause")}>
+                {activeSlotObj.paused?"Reopen bookings":"Pause bookings"}
+              </Button>
+              {!activeSlotObj.paused && <Button size="sm" variant="outline" disabled={advancing} onClick={()=>adjust("delay")}>Delay +15 min</Button>}
+              {activeSlotObj.resumeAt && Date.parse(activeSlotObj.resumeAt)>Date.now() && <Button size="sm" variant="outline" disabled={advancing} onClick={()=>adjust("resume")}>
+                Clear delay · {new Date(activeSlotObj.resumeAt).toLocaleTimeString("en-IN",{timeZone:"Asia/Kolkata",hour:"numeric",minute:"2-digit"})}
+              </Button>}
+            </>}
             {doctorOptions && doctorOptions.length > 0 && (
               <select
+                disabled={advancing}
                 value={effectiveDoctorId}
                 onChange={(e) => {
                   const nextId = e.target.value;
+                  setSummary(null);
                   setSelectedDoctorId(nextId);
                   setSelectedSlotKey("");
                   onDoctorChange?.(nextId);
@@ -176,7 +210,8 @@ export function LiveOpdQueueCard({
             {summary && summary.slots.length > 0 && (
               <select
                 value={selectedSlotKey || summary.activeSlotKey}
-                onChange={(e) => setSelectedSlotKey(e.target.value)}
+                disabled={advancing}
+                onChange={(e) => {setSummary(null);setSelectedSlotKey(e.target.value);}}
                 aria-label="Select time slot for Live OPD Queue"
                 className="h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 outline-none focus:ring-1 focus:ring-[#1a76d1] focus:border-[#1a76d1]"
               >
@@ -194,7 +229,7 @@ export function LiveOpdQueueCard({
               size="sm"
               variant="outline"
               disabled={loading}
-              onClick={fetchQueue}
+              onClick={()=>void fetchQueue()}
               className="h-8 w-8 p-0 border-slate-200 text-slate-600 hover:text-[#1560aa] hover:bg-blue-50"
               title="Refresh live queue"
             >

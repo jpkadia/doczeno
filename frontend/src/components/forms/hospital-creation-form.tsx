@@ -122,7 +122,7 @@ export function HospitalCreationForm() {
     formValues,
     currentStep,
     formType: "HOSPITAL",
-    getEmail: (v) => v.adminEmail || v.email,
+    getEmail: (v) => v.adminEmail,
     getName: (v) => v.hospitalName,
     hasContent: (v, step) => {
       if (step && step > 1) return true;
@@ -175,7 +175,7 @@ export function HospitalCreationForm() {
 
   const handleSlugAutofill = (name: string) => {
     if (!formValues.slug) {
-      const generated = name.toLowerCase().replace(/[^a-z0-9]/g, "-").replace(/-+/g, "-");
+      const generated = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").replace(/^(dr-)+/, "");
       setValue("slug", generated, { shouldValidate: true });
     }
   };
@@ -1086,7 +1086,8 @@ export function HospitalCreationForm() {
       <OtpVerificationDialog
         open={showOtpDialog}
         onOpenChange={setShowOtpDialog}
-        email={formValues.adminEmail || formValues.email || ""}
+        email={formValues.adminEmail || ""}
+        formType="HOSPITAL"
         name={formValues.adminName || formValues.hospitalName}
         onVerified={handleVerifyOtpAndCreate}
       />

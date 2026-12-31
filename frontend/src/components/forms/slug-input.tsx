@@ -42,7 +42,10 @@ export function SlugInput({
   required = true,
 }: SlugInputProps) {
   const { platformDomain } = usePlatformDomain();
-  const effectivePrefix = prefix || `${platformDomain}/`;
+  // Doctor links always start with "dr-": it is shown in the fixed part and cannot be edited.
+  const locked = type === "HOSPITAL" ? "" : "dr-";
+  const withoutLocked = (slug: string) => (locked && slug.startsWith(locked) ? slug.slice(locked.length) : slug);
+  const effectivePrefix = `${prefix || `${platformDomain}/`}${locked}`;
   const [checking, setChecking] = React.useState(false);
   const [status, setStatus] = React.useState<"idle" | "available" | "taken">("idle");
   const [statusMsg, setStatusMsg] = React.useState<string | null>(null);
@@ -111,7 +114,8 @@ export function SlugInput({
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const raw = e.target.value;
-    const sanitized = sanitizeSlug(raw);
+    const name = withoutLocked(sanitizeSlug(raw)).replace(/^-+/, "");
+    const sanitized = name ? locked + name : "";
     onChange(sanitized);
 
     if (debounceTimerRef.current) {
@@ -176,10 +180,10 @@ export function SlugInput({
         <div className="relative flex-1 min-w-0">
           <Input
             id={id}
-            value={value}
+            value={withoutLocked(value)}
             onChange={handleChange}
             onBlur={handleBlur}
-            placeholder={placeholder}
+            placeholder={withoutLocked(placeholder)}
             disabled={disabled}
             className={cn(
               "rounded-t-none sm:rounded-t-md sm:rounded-l-none rounded-b-md lowercase font-mono text-sm tracking-tight pr-24 w-full",
@@ -215,7 +219,7 @@ export function SlugInput({
         <p className="text-xs text-destructive font-medium">{error || statusMsg}</p>
       ) : status === "available" ? (
         <p className="text-[11px] text-[#1560aa] font-medium">
-          Your live address will be: <strong className="font-mono">{effectivePrefix}{value}</strong>
+          Your live address will be: <strong className="font-mono">{effectivePrefix}{withoutLocked(value)}</strong>
         </p>
       ) : hint ? (
         <p className="text-[11px] text-muted-foreground">{hint}</p>

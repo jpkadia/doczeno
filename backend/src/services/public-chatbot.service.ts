@@ -1,3 +1,4 @@
+import {issueTicket} from "./appointment-ticket";
 import mongoose from "mongoose";
 import {
   connectedDoctors, doctorLabel, doctorReference, doctorServices, eligibleDoctors, fitReason, hospitalServices, publishedFaqs,
@@ -23,7 +24,10 @@ import {
   IAppointmentDraft,
   IPendingAccess,
 } from "@/models";
-import { AppointmentBookingService } from "./appointment-booking.service";
+import {changed} from "./appointment-events";
+import { AppointmentHold } from "@/models/AppointmentHold";
+import { clock } from "./appointment-plan";
+import { AppointmentBookingService, labelForStart, parseTimeToMinutes, formatTime24To12 } from "./appointment-booking.service";
 import {
   ragKnowledgeService,
   TenantRetrievalScope,
@@ -172,7 +176,7 @@ async function appointmentStatusReply(appointment: IAppointment, lang: ChatbotLa
     t("Doctor", "डॉक्टर", "ડોક્ટર", "Doctor", "Doctor") + ": " + (doctor?.doctorName ? doctorLabel(doctor) : entityName),
     ...(org?.name ? [t("Hospital/Clinic", "अस्पताल/क्लिनिक", "હોસ્પિટલ/ક્લિનિક", "Hospital/Clinic", "Hospital/Clinic") + ": " + org.name] : []),
     t("Date", "तारीख", "તારીખ", "Tarikh", "Date") + ": " + date,
-    t("Time Slot", "समय", "સમય", "Samay", "Time Slot") + ": " + (appointment.timeSlot || "N/A"),
+    t("Time Slot", "समय", "સમય", "Samay", "Time Slot") + ": " + (appointment.scheduledTime || appointment.timeSlot || "N/A"),
     t("Live OPD Queue", "लाइव OPD क्यू", "લાઇવ OPD ક્યૂ", "Live OPD Queue", "Live OPD Queue") + ": " + queue.queueMessage,
   ].join("\n");
 }
@@ -862,6 +866,7 @@ export class PublicChatbotService {
     appointmentId?: string;
     tokenNumber?: number;
     isAppointmentBooked?: boolean;
+    liveTicket?:string;liveDoctor?:string;
   }> {
     const { slug, doctorSlug, sessionId, message } = params;
 
@@ -963,6 +968,7 @@ export class PublicChatbotService {
       : [...conversation.messages].reverse().find(m => m.role === "user" && showsLanguage(m.content))?.content || trimmedMessage;
     const lang = detectLanguage(spokenText);
     const previous = conversation.appointmentDraft;
+    const previousHold=previous?.scheduledStart ? previous.bookingKey : undefined;
     const lastReply = conversation.messages.at(-1);
     const confirmation = isPositiveConfirmation(trimmedMessage);
     const norm = normalizeBookingText(trimmedMessage);
@@ -984,6 +990,10 @@ export class PublicChatbotService {
       conversation.messages.push({ role: "user", content: trimmedMessage, timestamp: new Date() });
       conversation.messages.push({ role: "assistant", content: response, confirmationId, ...receipt, timestamp: new Date() });
       await conversation.save();
+      if(previousHold && conversation.appointmentDraft?.bookingKey!==previousHold) {
+        const released = await AppointmentHold.findOneAndDelete({_id:previousHold,owner:String(conversation._id)});
+        if (released) changed(released.doctorId,scope.organizationId);
+      }
       return { response, sessionId, confirmationId };
     };
     /** Answers a side question. Details already given for a booking stay saved. */
@@ -1021,32 +1031,11 @@ export class PublicChatbotService {
       const { appointmentId, tokenNumber, timeSlot } = saved;
       const lines = [tokenNumber ? formatBookingSuccessReply({
         lang, appointmentId, tokenNumber, doctorName: draft.doctorName!, displayDate: formatDisplayDate(draft.appointmentDate),
-        patientName: draft.patientName!, patientAge: draft.patientAge!, patientAgeText: draft.patientAgeText, patientPhone: draft.patientPhone!, timeSlot,
+        patientName: draft.patientName!, patientAge: draft.patientAge!, patientAgeText: draft.patientAgeText, patientPhone: draft.patientPhone!, timeSlot: draft.scheduledTime ? draft.scheduledTime+" IST (OPD "+timeSlot+")" : timeSlot,
       }) : receiptText(saved)];
-      let retry: IPendingAccess | null = null;
       if (draft.rescheduleOf) {
-        // The new visit is stored, so nothing below may hide its ID. Repeating the release is harmless.
-        let old: IAppointment | null = null;
-        let result: Awaited<ReturnType<typeof cancelByPatient>> | "KEPT" | null = null;
-        for (let attempt = 0; attempt < 2 && !result; attempt++) {
-          try {
-            old = await Appointment.findById(draft.rescheduleOf);
-            result = !old || !samePatient(old, draft) ? "KEPT" : await cancelByPatient(old, "Rescheduled to " + appointmentId + " via chatbot");
-          } catch { /* tried once more, then left to the patient */ }
-        }
-        const oldId = old?.appointmentId ?? draft.rescheduleId;
-        if (result === "CANCELLED" || result === "ALREADY_CANCELLED") {
-          lines.push(t("Your earlier appointment is cancelled: ", "आपकी पुरानी अपॉइंटमेंट रद्द हो गई: ", "તમારી જૂની એપોઇન્ટમેન્ટ રદ થઈ: ", "Tamari juni appointment cancel thai: ", "Aapki purani appointment cancel ho gayi: ") + oldId);
-        } else if (result === "KEPT" && old) {
-          lines.push(t("Your earlier appointment stays as it is: ", "आपकी पहले वाली अपॉइंटमेंट वैसी ही रहेगी: ", "તમારી પહેલાની એપોઇન્ટમેન્ટ એમની એમ રહેશે: ", "Tamari pahela ni appointment em ni em raheshe: ", "Aapki pehle wali appointment waisi hi rahegi: ") + oldId);
-        } else if (!result && oldId) {
-          if (!isChatbotTrackingDisabled) {
-            retry = { action: "CANCEL", step: "CONFIRM", appointmentId: oldId, verifiedId: oldId, expiresAt: new Date(Date.now() + 15 * 60000) };
-          }
-          lines.push(t("Your earlier appointment could not be cancelled just now: ", "आपकी पुरानी अपॉइंटमेंट अभी रद्द नहीं हो पाई: ", "તમારી જૂની એપોઇન્ટમેન્ટ હમણાં રદ થઈ શકી નથી: ", "Tamari juni appointment hamna cancel thai shaki nathi: ", "Aapki purani appointment abhi cancel nahi ho payi: ") + oldId + "\n"
-            + (retry ? t("Reply 'Yes' to try again, or ask the clinic to cancel it.", "फिर कोशिश के लिए 'हाँ' लिखें या क्लिनिक से रद्द करवाएं।", "ફરી પ્રયાસ માટે 'હા' લખો અથવા ક્લિનિકને રદ કરવા કહો.", "Fari try karva 'Haa' lakho athva clinic ne cancel karva kaho.", "Dobara koshish ke liye 'Haan' likhein ya clinic se cancel karwayein.")
-              : t("Please ask the clinic to cancel it.", "कृपया क्लिनिक से रद्द करवाएं।", "કૃપા કરીને ક્લિનિકને રદ કરવા કહો.", "Clinic ne cancel karva kaho.", "Kripya clinic se cancel karwayein.")));
-        }
+        // The old visit and the new one are changed in one transaction.
+        lines.push(t("Your earlier appointment is cancelled: ","पहले की अपॉइंटमेंट रद्द हो गई: ","અગાઉની મુલાકાત રદ થઈ: ","Pahelani appointment cancel thai: ","Pehle ki appointment cancel ho gayi: ")+draft.rescheduleId);
       } else if (!isChatbotTrackingDisabled) {
         lines.push(t("Keep this ID. To check, cancel or reschedule later you will need the ID and this mobile number.",
           "यह आईडी संभाल कर रखें। बाद में स्टेटस, रद्द या तारीख बदलने के लिए आईडी और यही मोबाइल नंबर चाहिए होगा।",
@@ -1059,13 +1048,16 @@ export class PublicChatbotService {
       // on the pending draft allows history/next turn to recover this write.
       await ChatbotConversation.updateOne(
         { _id: conversation._id, "appointmentDraft.bookingKey": draft.bookingKey, "appointmentDraft.step": "AWAITING_CONFIRMATION" },
-        { $set: { appointmentDraft: { ...draft, step: "BOOKED", timeSlot, processingAt: undefined }, pendingAccess: retry },
+        { $set: { appointmentDraft: { ...draft, step: "BOOKED", timeSlot, processingAt: undefined }, pendingAccess: null },
           $push: { messages: { $each: [
             { role: "user", content: trimmedMessage, timestamp: new Date() },
             { role: "assistant", content: response, appointmentId, tokenNumber, timestamp: new Date() },
           ] } }, $inc: { __v: 1 } }
       ).catch(() => console.warn("Chatbot receipt persistence deferred"));
-      return { response, sessionId, appointmentId, tokenNumber, isAppointmentBooked: true };
+      return { response, sessionId, appointmentId, tokenNumber, isAppointmentBooked: true,
+        ...(!isChatbotTrackingDisabled && draft.bookingKey && draft.doctorId && draft.scheduledStart ? {
+          liveDoctor:draft.doctorId,liveTicket:issueTicket(draft.bookingKey,draft.doctorId,!scope.doctorId,true)
+        }:{}) };
     };
 
     if (draft.processingAt && draft.bookingKey) {
@@ -1122,13 +1114,18 @@ export class PublicChatbotService {
         appointmentId: { $in: appointmentIdVariants(receipt.appointmentId) },
       }).select("status").lean().catch(() => null);
       const cancelled = row?.status === "CANCELLED";
-      const text = receiptText(receipt) + (cancelled ? "\n" + t("This appointment is cancelled.",
+      const text = !row ? t("I can't verify this appointment now. Please contact the clinic.",
+        "अभी इस अपॉइंटमेंट की पुष्टि नहीं हो सकी। कृपया क्लिनिक से संपर्क करें।",
+        "હમણાં આ એપોઇન્ટમેન્ટની પુષ્ટિ થઈ શકી નથી. કૃપા કરીને ક્લિનિકનો સંપર્ક કરો.",
+        "Haal aa appointment confirm thai shaki nathi. Clinic no sampark karo.",
+        "Abhi ye appointment verify nahi ho paayi. Clinic se sampark karein.") + " ID: " + receipt.appointmentId
+        : receiptText(receipt) + (cancelled ? "\n" + t("This appointment is cancelled.",
         "यह अपॉइंटमेंट रद्द हो चुकी है।", "આ એપોઇન્ટમેન્ટ રદ થઈ ગઈ છે.", "Aa appointment cancel thai gai chhe.", "Yeh appointment cancel (cancelled) ho chuki hai.") : "");
       // Saved without a version check: two quick "yes" messages must both get the receipt. The ID stays marked only on the message that issued it.
       await ChatbotConversation.updateOne({ _id: conversation._id }, { $push: { messages: { $each: [
         { role: "user", content: trimmedMessage, timestamp: new Date() }, { role: "assistant", content: text, timestamp: new Date() },
       ] } }, $inc: { __v: 1 } }).catch(() => console.warn("Chatbot receipt persistence deferred"));
-      return { sessionId, ...receipt, isAppointmentBooked: !cancelled, response: text };
+      return { sessionId, ...receipt, isAppointmentBooked: !!row && !cancelled, response: text };
     };
     if (legacyId && (confirmation || asksId) && !wantsBooking && !typedId && !pending) return receiptNow({ appointmentId: legacyId });
     if (oldReceipt?.appointmentId && !pending && !change && ((previous?.step === "BOOKED" && confirmation && !wantsBooking)
@@ -1753,7 +1750,7 @@ export class PublicChatbotService {
       };
       // Also finds bookings from the form and the desk. Two chats at the same moment are stopped by the unique index.
       const twin = await Appointment.exists({
-        _id: { $ne: draft.bookingKey }, doctorId: draft.doctorId,
+        _id: { $nin: [draft.bookingKey, draft.rescheduleOf].filter(Boolean) }, doctorId: draft.doctorId,
         appointmentDate: new Date(draft.appointmentDate + "T00:00:00Z"), timeSlot: draft.timeSlot, status: { $in: ["PENDING", "CONFIRMED"] },
         patientPhone: new RegExp([...draft.patientPhone!].join("\\D*") + "$"), // stored as typed, for example "98765 43210"
         patientName: new RegExp("^" + draft.patientName!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$", "i"),
@@ -1772,6 +1769,7 @@ export class PublicChatbotService {
       }
       try {
         const result = await AppointmentBookingService.bookAppointment({
+          scheduledStart:draft.scheduledStart, replaceId:draft.rescheduleOf,
           chatbotBookingKey: draft.bookingKey, reviewedDoctor: { name: draft.doctorName!, specialization: draft.specialization! },
           source: "AI_CHATBOT", doctorId: draft.doctorId, organizationId: draft.organizationId,
           patientName: draft.patientName!, patientAge: draft.patientAge!, patientAgeText: draft.patientAgeText, patientPhone: draft.patientPhone!,
@@ -1800,7 +1798,7 @@ export class PublicChatbotService {
     }
 
     const { slots } = await AppointmentBookingService.resolveDoctorSlotsForDate({
-      doctor: selected, org: orgDoc, dateInput: draft.appointmentDate!,
+      doctor: selected, org: orgDoc, dateInput: draft.appointmentDate!, ignoreHold:previousHold,
     });
     const requestedSlot = draft.timeSlot!;
     const available = slots.filter(s => !s.isFull && !s.isPast);
@@ -1822,12 +1820,28 @@ export class PublicChatbotService {
       return ask(formatSlotBookingErrorReply({ lang, code: "INVALID_SLOT" })
         + "\n" + available.map(s => s.displayLabel).join(", "));
     }
+    const parsedMinute = requestedSlot === slot.displayLabel ? null : parseTimeToMinutes(requestedSlot);
+    const preferred=parsedMinute!==null ? clock(parsedMinute) :
+      (requestedSlot===slot.displayLabel ? draft.scheduledStart : undefined);
     draft.timeSlot = slot.displayLabel;
     draft.timeInferred = undefined;
     if (draft.rescheduleOf && await Appointment.exists({ _id: draft.rescheduleOf, doctorId: draft.doctorId, timeSlot: draft.timeSlot,
+      ...(preferred ? {scheduledStart:preferred} : {}),
       appointmentDate: new Date(draft.appointmentDate + "T00:00:00Z"), status: { $in: ["PENDING", "CONFIRMED"] } })) return ask(sameSlot);
-    draft.step = "AWAITING_CONFIRMATION";
-    draft.bookingKey = new mongoose.Types.ObjectId().toString();
+    draft.step="AWAITING_CONFIRMATION";
+    draft.bookingKey=new mongoose.Types.ObjectId().toString();
+    let timing="";
+    if(slot.availableStarts) {
+      const start=await AppointmentBookingService.reserveReview({doctorId:String(selected._id),date:draft.appointmentDate!,
+        slotKey:slot.slotKey,owner:String(conversation._id),key:draft.bookingKey,preferred});
+      if(!start){draft.timeSlot=undefined; return ask(dayFullReply(lang));}
+      draft.scheduledStart=start;
+      draft.scheduledTime=labelForStart(start);
+      const alternative=preferred && preferred!==start;
+      timing=(alternative ? t("Requested time unavailable. Alternative","चुना हुआ समय उपलब्ध नहीं है। दूसरा समय","પસંદ કરેલો સમય ઉપલબ્ધ નથી. બીજો સમય","Pasand karelo samay nathi. Bijo samay","Maanga hua time available nahi hai. Dusra time")
+        : t("Your consultation","आपकी मुलाकात","તમારી મુલાકાત","Tamari mulakat","Aapki appointment"))+" — "+draft.scheduledTime+" IST\n"+
+        t("Held for 2 minutes. Confirm only if this time works.","2 मिनट के लिए रोका है। समय सही हो तभी पुष्टि करें।","2 મિનિટ માટે રાખેલ છે. સમય યોગ્ય હોય તો જ ખાતરી કરો.","2 minute mate rakhyu chhe. Samay barabar hoy to j confirm karo.","2 minute ke liye hold hai. Samay sahi ho tabhi confirm karein.")+"\n\n";
+    }
     conversation.appointmentDraft = draft;
     const summary = formatBookingSummaryReply({
       lang, doctorLabel: doctorLabel(selected), hospitalName: orgDoc?.name, draft,
@@ -1837,9 +1851,21 @@ export class PublicChatbotService {
     const replaces = draft.rescheduleOf && draft.rescheduleId ? "\n\n" + t("When you confirm, your earlier appointment will be cancelled: ", "कन्फर्म करने पर आपकी पुरानी अपॉइंटमेंट रद्द हो जाएगी: ",
       "કન્ફર્મ કરશો ત્યારે તમારી જૂની એપોઇન્ટમેન્ટ રદ થશે: ", "Confirm karsho tyare tamari juni appointment cancel thashe: ", "Confirm karne par aapki purani appointment cancel ho jayegi: ") + draft.rescheduleId : "";
     const clinicDecides = reason.unverified || (reason.conditions.length > 0 && !departmentOf(selected.specialization));
-    return reply(rescheduleNote + keptNote + partNote + summary + replaces + (!clinicDecides ? "" : "\n\n" + t("The clinic will confirm that this doctor sees this concern.",
-      "क्लिनिक पुष्टि करेगा कि यह डॉक्टर इस तकलीफ़ को देखते हैं।", "આ ડૉક્ટર આ તકલીફ જુએ છે કે નહીં તે ક્લિનિક કન્ફર્મ કરશે.",
-      "Aa doctor aa taklif jue chhe ke nahi te clinic confirm karshe.", "Yeh doctor is takleef ko dekhte hain ya nahi, yeh clinic confirm karega.")), draft.bookingKey);
+    try {
+      return await reply(rescheduleNote + keptNote + partNote + timing + summary + replaces + (!clinicDecides ? "" : "\n\n" + t("The clinic will confirm that this doctor sees this concern.",
+        "क्लिनिक पुष्टि करेगा कि यह डॉक्टर इस तकलीफ़ को देखते हैं।", "આ ડૉક્ટર આ તકલીફ જુએ છે કે નહીં તે ક્લિનિક કન્ફર્મ કરશે.",
+        "Aa doctor aa taklif jue chhe ke nahi te clinic confirm karshe.", "Yeh doctor is takleef ko dekhte hain ya nahi, yeh clinic confirm karega.")), draft.bookingKey);
+    } catch (error) {
+      // If saving the conversation failed (e.g. concurrent write __v conflict), release any newly created hold immediately.
+      if (draft.bookingKey && draft.bookingKey !== previousHold) {
+        const orphan = await AppointmentHold.findOneAndDelete({
+          _id: draft.bookingKey,
+          owner: String(conversation._id),
+        });
+        if (orphan) changed(orphan.doctorId, scope.organizationId);
+      }
+      throw error;
+    }
   }
 
   /** Open slots for one date, or for every bookable day when no date was given. */
@@ -1853,7 +1879,7 @@ export class PublicChatbotService {
     const days = dateStr ? [dateStr] : getBookingWindowDays(schedule, weeklyOff).filter(d => d.isOpen).map(d => d.dateStr);
     const lines = await Promise.all(days.map(async day => {
       const { slots } = await AppointmentBookingService.resolveDoctorSlotsForDate({ doctor, org: orgDoc, dateInput: day });
-      const open = slots.filter(s => !s.isFull && !s.isPast).map(s => s.displayLabel);
+      const open = slots.filter(s => !s.isFull && !s.isPast).map(s => s.displayLabel + (s.availableStarts?.length ? " (" + s.availableStarts.slice(0,5).map(formatTime24To12).join(", ") + ")" : ""));
       return open.length ? formatDisplayDate(day) + " – " + open.join(", ") : dateStr ? (slots.length && slots.every(s => s.isPast) ? dayOverReply(lang) : dayFullReply(lang)) : "";
     }));
     return [doctorLabel(doctor), ...(lines.filter(Boolean).length ? lines.filter(Boolean) : [dayFullReply(lang)])].join("\n");

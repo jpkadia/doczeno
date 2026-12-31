@@ -66,8 +66,15 @@ export function SlugAdminLoginClient({
     let isMounted = true;
 
     async function checkExistingAuth() {
-      if (isInactiveReason || isUnauthorized) {
+      if (isInactiveReason) {
         clearClientAuthState();
+        setIsCheckingAuth(false);
+        return;
+      }
+
+      // If redirected as unauthorized (e.g., Superadmin or another clinic's admin opened this portal),
+      // show this portal's login form directly without clearing the other tab's session.
+      if (isUnauthorized) {
         setIsCheckingAuth(false);
         return;
       }

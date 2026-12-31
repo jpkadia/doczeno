@@ -1,4 +1,5 @@
 "use client";
+import {useVisitReceipt} from "@/lib/appointment-receipt";
 
 import * as React from "react";
 import { X, Send, Bot, AlertCircle, RefreshCw, RotateCcw, Copy, Check, Ticket } from "lucide-react";
@@ -9,6 +10,7 @@ import { resolveThemePalette } from "@/lib/theme-palettes";
 import { useWebsiteThemeMode } from "@/components/themes/shared/website-mode-context";
 
 interface ChatMessage {
+  liveTicket?:string;liveDoctor?:string;
   id: string;
   role: "user" | "assistant";
   content: string;
@@ -183,6 +185,8 @@ function ChatSession({
   };
 
   const [messages, setMessages] = React.useState<ChatMessage[]>([defaultGreeting]);
+  const recentVisit=[...messages].reverse().find(m=>m.liveTicket);
+  const liveState=useVisitReceipt(recentVisit?.liveTicket,recentVisit?.liveDoctor,isOpen)?.queueInfo.queueMessage;
 
   const fetchHistory = React.useCallback(async () => {
     const query = new URLSearchParams({ slug: primarySlug });
@@ -272,6 +276,7 @@ function ChatSession({
         tokenNumber?: number;
         appointmentId?: string;
         isAppointmentBooked?: boolean;
+        liveTicket?:string;liveDoctor?:string;
       }>("/chatbot/public/message", {
         slug: primarySlug,
         doctorSlug: childDocSlug,
@@ -290,7 +295,7 @@ function ChatSession({
         appointmentId: extractedId,
         confirmationId: response.confirmationId,
         tokenNumber: response.tokenNumber,
-        isAppointmentBooked: response.isAppointmentBooked,
+        isAppointmentBooked: response.isAppointmentBooked,liveDoctor:response.liveDoctor,liveTicket:response.liveTicket,
       };
 
       setMessages((prev) => [...prev, assistantMessage]);
@@ -510,6 +515,7 @@ function ChatSession({
                       isDark ? "#60a5fa" : theme.primary
                     )}
 
+                    {msg===recentVisit && liveState && <p aria-live="polite" className="mt-2 font-semibold">Live OPD · {liveState}</p>}
                     {/* Dedicated 1-Click Copy Card for Appointment Tracking ID */}
                     {trackingId && (
                       <div

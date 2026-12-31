@@ -181,11 +181,11 @@ export const difficult: Conversation[] = [
     ],
   },
   {
-    id: "D21", title: "asks to move a visit to the session it is already in", page: "skin", wholeDay: true, steps: [
+    id: "D21", title: "asks to move a visit to the 12-minute window it is already in", page: "skin", wholeDay: true, steps: [
       review("Book appointment for rash, name Mohit Jain, age 34, phone 9876600002, tomorrow 10 AM", { ...mohit, date: "tomorrow", time: "wholeDay" }),
       book("yes", "first"),
       ask("reschedule my appointment 9876600002", { ...mohit, moves: "first" }, stays),
-      step("kal shaam 6 baje book kar do", /isi date aur time/i, { saves: { date: "tomorrow", time: "wholeDay" } }),
+      step("kal subah 10 baje book kar do", /isi date aur time/i, { saves: { date: "tomorrow", time: "wholeDay" } }),
       step("yes", /same date and time|already on this date/i),
     ],
   },
@@ -248,11 +248,11 @@ export const difficult: Conversation[] = [
     ],
   },
   {
-    id: "D29", title: "picks the same session, asks the fee, then finds another day", page: "skin", wholeDay: true, steps: [
+    id: "D29", title: "picks the same time, asks the fee, then finds another day", page: "skin", wholeDay: true, steps: [
       review("Book appointment for rash, name Mohit Jain, age 34, phone 9876600002, tomorrow 10 AM", { ...mohit, date: "tomorrow", time: "wholeDay" }),
       book("yes", "first"),
       ask("reschedule my appointment 9876600002", { ...mohit, moves: "first" }, stays),
-      step("kal shaam 6 baje book kar do", /isi date aur time/i, { saves: { date: "tomorrow", time: "wholeDay" } }),
+      step("kal subah 10 baje book kar do", /isi date aur time/i, { saves: { date: "tomorrow", time: "wholeDay" } }),
       step("fees kitni hai?", /700[\s\S]*isi date aur time/i),
       review("parso", { date: "dayAfter" }, undefined, { shows: "first" }),
       book("yes", "second", { cancels: "first" }),

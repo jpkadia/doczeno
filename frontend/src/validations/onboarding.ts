@@ -25,6 +25,7 @@ export function timeStringToMinutes(timeStr: string): number {
 
 export const timeSlotSchema = z
   .object({
+    maxPatients: z.number().int().nonnegative().nullable().optional(),
     startTime: z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "Start time must be HH:MM"),
     endTime: z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/, "End time must be HH:MM"),
   })
@@ -49,6 +50,21 @@ export const dayScheduleSchema = z.object({
 export const consultationHoursSchema = z
   .array(dayScheduleSchema)
   .min(1, "At least one day schedule is required")
+  .refine(
+    (days) => {
+      const seen = new Set<string>();
+      return days.every((d) => {
+        if (seen.has(d.day)) return false;
+        seen.add(d.day);
+        if (d.isClosed) return true;
+        const sorted = [...d.slots].sort((a, b) => a.startTime.localeCompare(b.startTime));
+        return sorted.every((slot, i) => !i || sorted[i - 1]!.endTime <= slot.startTime);
+      });
+    },
+    {
+      message: "Each working day must have unique, non-overlapping consultation slots",
+    }
+  )
   .refine(
     (days) => days.every((d) => d.isClosed || d.slots.length > 0),
     {
@@ -131,7 +147,7 @@ export const onlyDoctorOnboardingSchema = z.object({
   oldCaseFee: z.number().min(0, "Fee cannot be negative").optional(),
   whatsApp: phoneSchema,
   email: z.string().email("Valid email address is required"),
-  adminEmail: z.string().email("Valid admin login email is required").optional().or(z.literal("")),
+  adminEmail: z.string().email("Valid admin login email is required"),
   consultationHours: consultationHoursSchema,
   weeklyOff: z.array(z.enum(DAYS_OF_WEEK)).min(0),
   appointmentRequired: z.boolean().default(true),
@@ -173,7 +189,9 @@ export const hospitalOnboardingSchema = z
     hospitalName: z.string().min(2, "Hospital or Clinic name is required"),
     type: z.enum(["HOSPITAL", "CLINIC"]).default("HOSPITAL"),
     specialties: z.array(z.string()).min(1, "Please select at least one medical specialty/department").default([]),
-    slug: slugSchema,
+    slug: slugSchema.refine((slug) => !/^dr(-|$)/.test(slug), {
+      message: "A hospital or clinic link cannot start with \"dr-\". It is kept for doctors.",
+    }),
     about: z.string().optional().default(""),
     phone: phoneSchema,
     whatsApp: phoneSchema,
@@ -240,7 +258,7 @@ export const hospitalDoctorOnboardingSchema = z
       .max(70, "Experience cannot exceed 70 years"),
     whatsApp: phoneSchema,
     email: z.string().email("Valid email address is required"),
-    adminEmail: z.string().email("Valid admin login email is required").optional().or(z.literal("")),
+    adminEmail: z.string().email("Valid admin login email is required"),
     consultationHours: consultationHoursSchema,
     weeklyOff: z.array(z.enum(DAYS_OF_WEEK)).min(0),
     appointmentRequired: z.boolean().default(true),
